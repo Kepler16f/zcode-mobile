@@ -22,6 +22,7 @@ import { SettingsPage } from "@/SettingsPage.js";
 import { CodingPlanUpgradeDialogProvider } from "@/settings/CodingPlanUpgradeDialogProvider.js";
 import { WelcomeScreen, type LoginCompleteReason } from "@/WelcomeScreen.js";
 import { setDefaultFileDisplayBasePath } from "@/lib/fileDisplay.js";
+import { resolveWorkspacePurpose } from "@/lib/workspacePurpose.js";
 import { readRendererLaunchTimings, shouldReportLaunchToInput } from "@/lib/launchToInputReport.js";
 import { reportUiLaunchToInput } from "@/lib/uiPerfArmsTelemetry.js";
 import { countAllUnreadTasks } from "@/lib/unreadTaskCount.js";
@@ -159,6 +160,10 @@ function RootInner({
   supportsEmbeddedBrowser: explicitSupportsEmbeddedBrowser,
   allowRemoteWorkspace = true,
   initialWorkspaceLoadingFallback,
+  isRemoteDesktopMode = false,
+  remoteDesktopWorkspaces,
+  onRemoteDesktopSwitchWorkspace,
+  remoteDesktopStatusBanner,
 }: RootProps) {
   useEffect(() => {
     setMcpStorePlatform(platform);
@@ -432,7 +437,7 @@ function RootInner({
     shouldEnableProviderAvailabilityLoginEntryGuard();
   const { startupCheckCompleted: providerAvailabilityStartupCheckCompleted } =
     useProviderAvailabilityLoginEntryGuard({
-      enabled: providerAvailabilityLoginEntryGuardEnabled,
+      enabled: !isRemoteDesktopMode && providerAvailabilityLoginEntryGuardEnabled,
       user,
       isRestoringOAuthSession: isResolvingStartupAuthState || providerStartupSyncPending,
       providerFamilyDomain: appSettings?.providerFamilyDomain,
@@ -554,10 +559,12 @@ function RootInner({
     platform,
     supportsSettings,
     allowRemoteWorkspace,
-    // conversation backing workspace 只属于本地桌面主恢复链路；远程窗口和手机
-    // shared-host attachment 不能因此创建独立本地 runtime 或改变 replayable 边界。
-    ensureConversationWorkspaceOnRestore: isDesktop && restoreSession && !initialWorkspaceIdentity,
-    deferInactiveWorkspaceRestore: isDesktop && restoreSession && !initialWorkspaceIdentity,
+    // conversation backing workspace 属于本地主恢复链路（桌面与移动端本机均适用）；
+    // 远程窗口和远控模式不能因此创建独立本地 runtime 或改变 replayable 边界。
+    ensureConversationWorkspaceOnRestore:
+      !isRemoteDesktopMode && restoreSession && !initialWorkspaceIdentity,
+    deferInactiveWorkspaceRestore:
+      !isRemoteDesktopMode && restoreSession && !initialWorkspaceIdentity,
     unavailableWorkspacePath,
     tabStoreApi,
     activateTabByPath,
@@ -787,6 +794,49 @@ function RootInner({
   });
 
   useEffect(() => {
+    if (!isRemoteDesktopMode || !remoteDesktopWorkspaces?.length) {
+      return;
+    }
+    const { ensureWorkspaceTab } = tabStoreApi.getState();
+    for (const ws of remoteDesktopWorkspaces) {
+      const effectivePurpose = resolveWorkspacePurpose({
+        workspacePath: ws.workspacePath,
+        workspacePurpose: ws.workspacePurpose,
+      });
+      ensureWorkspaceTab(ws.workspacePath, {
+        ...(ws.workspaceIdentity ? { workspaceIdentity: ws.workspaceIdentity } : {}),
+        workspacePurpose: effectivePurpose,
+        ...(ws.remoteSessionId ? { remoteSessionId: ws.remoteSessionId } : {}),
+      });
+    }
+  }, [isRemoteDesktopMode, remoteDesktopWorkspaces, tabStoreApi]);
+
+  const remoteWorkspaceSwitchDispatchedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isRemoteDesktopMode || !onRemoteDesktopSwitchWorkspace) {
+      return;
+    }
+    const bridgeKey = initialWorkspaceIdentity?.trim() || initialWorkspaceAbsPath?.trim() || "";
+    const activeKey = workspaceShellIdentity?.trim() || workspaceShellPath?.trim() || "";
+    if (!bridgeKey || !activeKey || activeKey === bridgeKey) {
+      return;
+    }
+    if (remoteWorkspaceSwitchDispatchedRef.current === activeKey) {
+      return;
+    }
+    remoteWorkspaceSwitchDispatchedRef.current = activeKey;
+    const activeTaskId = useZCodeSessionStore.getState().workspaces[activeKey]?.activeTaskId ?? undefined;
+    onRemoteDesktopSwitchWorkspace(activeKey, activeTaskId);
+  }, [
+    initialWorkspaceAbsPath,
+    initialWorkspaceIdentity,
+    isRemoteDesktopMode,
+    onRemoteDesktopSwitchWorkspace,
+    workspaceShellIdentity,
+    workspaceShellPath,
+  ]);
+
+  useEffect(() => {
     if (
       shouldBlockRootRender({
         isResolvingStartupAuthState,
@@ -1012,83 +1062,90 @@ function RootInner({
     );
   }
 
+  const workspaceOrSettingsContent = !workspaceShellPath ? (
+    isSettingsTabActive ? (
+      <ScopedErrorBoundary
+        scope="settings-page"
+        resetKeys={["settings-root"]}
+        variant="panel"
+        className="h-full"
+      >
+        <SettingsPage {...settingsLayerProps} />
+      </ScopedErrorBoundary>
+    ) : null
+  ) : (
+    <RootWorkspaceContent
+      workspaceScopedServices={workspaceScopedServices}
+      baseFeedbackService={services.feedbackService}
+      workspaceShellPath={workspaceShellPath}
+      workspaceIdentity={workspaceShellIdentity}
+      workspaceRemoteSessionId={workspaceShellRemoteSessionId}
+      activeWorkspacePath={activeWorkspacePath}
+      isSettingsTabActive={isSettingsTabActive}
+      handleConnectRemote={handleConnectRemote}
+      handleSelectRemoteProject={handleSelectRemoteProject}
+      handleCancelRemoteProject={handleCancelRemoteProject}
+      handleReconnectRemoteWorkspace={handleReconnectRemoteWorkspace}
+      handleCreateTask={handleCreateTask}
+      handleCreateConversationTask={handleCreateConversationTask}
+      handleResolveConversationWorkspace={handleResolveConversationWorkspace}
+      handleOpenWorkspace={handleOpenWorkspace}
+      handleOpenFolderFromWorkspaceMenu={handleOpenFolderFromWorkspaceMenu}
+      handleOpenRemoteWorkspace={
+        allowRemoteWorkspace ? handleOpenRemoteConnection : undefined
+      }
+      handleCreateScratchWorkspace={handleCreateScratchWorkspace}
+      remoteConnectionInProgress={remoteConnectionInProgress}
+      remoteWorkspaceSessions={remoteWorkspaceSessions}
+      allowRemoteWorkspace={allowRemoteWorkspace}
+      handleBackFromSettings={handleBackFromSettings}
+      handleLogout={user ? handleLogout : undefined}
+      onLogin={!user ? handleOpenLoginEntry : undefined}
+      user={user}
+      reconnectingRemoteWorkspaceKeys={reconnectingRemoteWorkspaceKeys}
+      remoteWorkspaceErrorByWorkspaceKey={remoteWorkspaceErrorByWorkspaceKey}
+      reconnectingRemoteWorkspaceLogsByWorkspaceKey={
+        reconnectingRemoteWorkspaceLogsByWorkspaceKey
+      }
+      remoteConnectionLogs={remoteConnectionLogs}
+      allowOpenWorkspace={allowOpenWorkspace}
+      isDesktop={isDesktop}
+      isMacDesktop={isMacDesktop}
+      isWindowsDesktop={isWindowsDesktop}
+      supportsEmbeddedBrowser={supportsEmbeddedBrowser}
+    />
+  );
+
   return (
     <RootShell>
       {rootModelSelectionErrorNode}
       {remoteConnectionDialog}
       {directoryBrowserDialog}
-      <OccupationOnboarding
-        showWindowControls={Boolean(isWindowsDesktop || (isDesktop && !isMacDesktop))}
-        showChildrenWhileLoading={!workspaceShellPath && isSettingsTabActive}
-        isMacDesktop={isMacDesktop}
-        isWindowsDesktop={isWindowsDesktop}
-      >
-        {/* 新引导属于应用级偏好；无项目时也要挂载，才能响应设置页的手动打开请求。 */}
-        {!workspaceShellPath ? (
-          isSettingsTabActive ? (
-            <ScopedErrorBoundary
-              scope="settings-page"
-              resetKeys={["settings-root"]}
-              variant="panel"
-              className="h-full"
-            >
-              <SettingsPage {...settingsLayerProps} />
-            </ScopedErrorBoundary>
-          ) : null
-        ) : (
-          <RootWorkspaceContent
-            workspaceScopedServices={workspaceScopedServices}
-            baseFeedbackService={services.feedbackService}
-            workspaceShellPath={workspaceShellPath}
-            workspaceIdentity={workspaceShellIdentity}
-            workspaceRemoteSessionId={workspaceShellRemoteSessionId}
-            activeWorkspacePath={activeWorkspacePath}
-            isSettingsTabActive={isSettingsTabActive}
-            handleConnectRemote={handleConnectRemote}
-            handleSelectRemoteProject={handleSelectRemoteProject}
-            handleCancelRemoteProject={handleCancelRemoteProject}
-            handleReconnectRemoteWorkspace={handleReconnectRemoteWorkspace}
-            handleCreateTask={handleCreateTask}
-            handleCreateConversationTask={handleCreateConversationTask}
-            handleResolveConversationWorkspace={handleResolveConversationWorkspace}
-            handleOpenWorkspace={handleOpenWorkspace}
-            handleOpenFolderFromWorkspaceMenu={handleOpenFolderFromWorkspaceMenu}
-            handleOpenRemoteWorkspace={
-              allowRemoteWorkspace ? handleOpenRemoteConnection : undefined
-            }
-            handleCreateScratchWorkspace={handleCreateScratchWorkspace}
-            remoteConnectionInProgress={remoteConnectionInProgress}
-            remoteWorkspaceSessions={remoteWorkspaceSessions}
-            allowRemoteWorkspace={allowRemoteWorkspace}
-            handleBackFromSettings={handleBackFromSettings}
-            handleLogout={user ? handleLogout : undefined}
-            onLogin={!user ? handleOpenLoginEntry : undefined}
-            user={user}
-            reconnectingRemoteWorkspaceKeys={reconnectingRemoteWorkspaceKeys}
-            remoteWorkspaceErrorByWorkspaceKey={remoteWorkspaceErrorByWorkspaceKey}
-            reconnectingRemoteWorkspaceLogsByWorkspaceKey={
-              reconnectingRemoteWorkspaceLogsByWorkspaceKey
-            }
-            remoteConnectionLogs={remoteConnectionLogs}
-            allowOpenWorkspace={allowOpenWorkspace}
-            isDesktop={isDesktop}
-            isMacDesktop={isMacDesktop}
-            isWindowsDesktop={isWindowsDesktop}
-            supportsEmbeddedBrowser={supportsEmbeddedBrowser}
-          />
-        )}
-        <ScopedErrorBoundary
-          scope="onboarding-dialog"
-          resetKeys={[workspaceShellIdentity?.trim() || workspaceShellPath]}
-          variant="silent"
+      {remoteDesktopStatusBanner}
+      {isRemoteDesktopMode ? (
+        workspaceOrSettingsContent
+      ) : (
+        <OccupationOnboarding
+          showWindowControls={Boolean(isWindowsDesktop || (isDesktop && !isMacDesktop))}
+          showChildrenWhileLoading={!workspaceShellPath && isSettingsTabActive}
+          isMacDesktop={isMacDesktop}
+          isWindowsDesktop={isWindowsDesktop}
         >
-          <OnboardingDialog
-            workspacePath={workspaceShellPath || undefined}
-            workspaceIdentity={workspaceShellIdentity}
-            isDesktop={isDesktop}
-          />
-        </ScopedErrorBoundary>
-      </OccupationOnboarding>
+          {/* 新引导属于应用级偏好；无项目时也要挂载，才能响应设置页的手动打开请求。 */}
+          {workspaceOrSettingsContent}
+          <ScopedErrorBoundary
+            scope="onboarding-dialog"
+            resetKeys={[workspaceShellIdentity?.trim() || workspaceShellPath]}
+            variant="silent"
+          >
+            <OnboardingDialog
+              workspacePath={workspaceShellPath || undefined}
+              workspaceIdentity={workspaceShellIdentity}
+              isDesktop={isDesktop}
+            />
+          </ScopedErrorBoundary>
+        </OccupationOnboarding>
+      )}
     </RootShell>
   );
 }

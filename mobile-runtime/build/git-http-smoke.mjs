@@ -148,7 +148,7 @@ await check("① 端到端真实克隆（GitHub smart-protocol，全链走桥 tr
   expect(typeof out === "string" && out.includes("已克隆"), `clone 结果异常：${String(out).slice(0, 200)}`);
   expect(vfs.existsSync(`${DIR}/.git`), ".git 没落到工作区");
   // 克隆后 status 可读（历史树落盘了）。
-  const st = await tool.handler({ action: "status" });
+  const st = await makeGitTool(DIR, gitFs, undefined).handler({ action: "status" });
   expect(typeof st === "string" && st.includes("分支"), `克隆后 status 异常：${String(st).slice(0, 120)}`);
   return { out: String(out).slice(0, 120) };
 });

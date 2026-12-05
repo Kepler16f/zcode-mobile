@@ -103,7 +103,8 @@ export function resolveAccountProviderConfigs(
     };
 
     if (connection.status === "available" || connection.status === "pending") {
-      if (access.mode === "start-plan") {
+      if (access.mode === "start-plan" &&
+        (connection.status === "pending" || connection.models !== undefined)) {
         const models = normalizeModelIds(connection.models);
         resolved.push([
           providerId,
@@ -118,6 +119,7 @@ export function resolveAccountProviderConfigs(
       resolved.push([
         providerId,
         new ProviderConfig({
+          // Start 已生效但响应省略模型范围时，保留当前内置配置里的模型清单。
           access: new ZhipuAccountAccessConfig({ entitled: connection.status === "available" }),
         }),
       ]);

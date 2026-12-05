@@ -93,11 +93,12 @@ await page.evaluate(() => {
 // 造出与真机竖屏一致的 DOM：#sidebar + 带宽度变量的 shell + 右侧抽屉占位。
 await page.evaluate(() => {
   document.body.innerHTML = `
-    <div id="sidebar" class="flex h-full">
-      <div class="flex-1"><button data-task-item-key="t1">会话 1</button></div>
-      <div class="footer"><button data-testid="task-settings-button">设置</button></div>
+    <div data-workspace-shell data-zcode-sidebar-visible="1" style="--workspace-sidebar-panel-width: 264px">
+      <div id="sidebar" class="flex h-full">
+        <div class="flex-1"><button data-task-item-key="t1">会话 1</button></div>
+        <div class="footer"><button data-testid="task-settings-button">设置</button></div>
+      </div>
     </div>
-    <div data-workspace-shell style="--workspace-sidebar-panel-width: 264px"></div>
     <div data-testid="mobile-side-pane-drawer" aria-hidden="true" style="position:fixed;right:0;top:0;width:300px;height:100%"></div>
   `;
   // 触屏优化开关：0.9.0 的窄屏旗子真相源（armNarrowFlag 读它）。
@@ -185,8 +186,8 @@ const stream = await page.evaluate(async () => {
 });
 out.stream = stream;
 check(
-  "B4 流式期 sync 次数被 rAF 合帧（120 次 DOM 抖动不该变成 120 次 sync）",
-  stream.observerRecords > 100 && stream.syncDelta < 120,
+  "B4 普通会话流式更新不触发抽屉或设置查询",
+  stream.observerRecords > 100 && stream.syncDelta === 0,
   `120 次流式 DOM 抖动 → 观察器记录 ${stream.observerRecords} 条、sync ${stream.syncDelta} 次（${stream.elapsedMs}ms）`,
 );
 
@@ -195,7 +196,8 @@ check(
 // 左侧收起时才跑 —— 也就是首屏默认状态。
 const closedCost = await page.evaluate(async () => {
   const shell = document.querySelector("[data-workspace-shell]");
-  shell.style.setProperty("--workspace-sidebar-panel-width", "0px"); // React 说侧栏收起
+  shell.setAttribute("data-zcode-sidebar-visible", "0");
+  shell.style.setProperty("--workspace-sidebar-panel-width", "0px");
   await new Promise((r) => setTimeout(r, 200));
   const before = { drawer: window.__probe.drawerQueryCount, settings: window.__probe.settingsQueryCount };
   const t0 = performance.now();
@@ -216,8 +218,8 @@ const closedCost = await page.evaluate(async () => {
 });
 out.closedDrawerCost = closedCost;
 check(
-  "B6 左侧抽屉收起时，每次 sync 都要做全文档 querySelector（0.9.0 新增 1 次）",
-  closedCost.drawerQueries > 0 && closedCost.settingsQueries > closedCost.drawerQueries,
+  "B6 左侧抽屉关闭时，普通 DOM 更新也不触发抽屉或设置查询",
+  closedCost.drawerQueries === 0 && closedCost.settingsQueries === 0,
   `50 次 DOM 抖动 → 抽屉查询 ${closedCost.drawerQueries} 次、设置层查询 ${closedCost.settingsQueries} 次（${closedCost.elapsedMs}ms）`,
 );
 
@@ -243,6 +245,29 @@ check(
 
 out.pageErrors = pageErrors;
 check("B7 壳安装与上述操作期间没有页面异常", pageErrors.length === 0, pageErrors.join(" | "));
+
+await page.evaluate(() => {
+  const shell = document.querySelector("[data-workspace-shell]");
+  shell.setAttribute("data-zcode-sidebar-visible", "1");
+  shell.style.setProperty("--workspace-sidebar-panel-width", "264px");
+});
+await page.waitForFunction(() => {
+  const scrim = document.getElementById("zcode-narrow-scrim");
+  return scrim && getComputedStyle(scrim).display !== "none";
+});
+// 暂停壳的下一帧同步，验证转横屏的第一帧就恢复并排和点击。
+await page.evaluate(() => {
+  window.__originalRaf = window.requestAnimationFrame;
+  window.requestAnimationFrame = () => 1;
+});
+await page.setViewportSize({ width: 851, height: 393 });
+const layout = await page.evaluate(() => ({
+  sidebar: getComputedStyle(document.getElementById("sidebar")).position,
+  scrim: getComputedStyle(document.getElementById("zcode-narrow-scrim")).display,
+}));
+check("B8 转横屏时无需等待 JS 布局同步即可解除遮罩", layout.sidebar !== "fixed" && layout.scrim === "none",
+  JSON.stringify(layout));
+await page.evaluate(() => { window.requestAnimationFrame = window.__originalRaf; });
 
 await browser.close();
 server.close();

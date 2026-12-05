@@ -61,8 +61,67 @@ try {
   const failed = await stageEngine.execute({ id: "bash-failed", name: "Bash", arguments: '{"command":"false"}' });
   assert.equal(writebacks, 0, "不完整的 SAF 镜像不得执行命令或回写");
   assert.equal(failed.errorCode, "mobile.safBashUnsafe");
+
+  // 验证授予所有文件访问权限后，/mnt/<名> 别名的动态刷新与工具引擎缓存失效（Bash/Delete 跟随 /sdcard 真路径）
+  let granted = false;
+  globalThis.zcodeDevice = { allFilesGranted: () => granted };
+  globalThis.zcodeWorkspace = {
+    localTreeAliases: () => JSON.stringify(granted ? { "/mnt/legacy-proj": "/sdcard/Download/legacy-proj" } : {}),
+  };
+  core.vfs.mkdir("/sdcard/Download/legacy-proj", { recursive: true });
+  core.vfs.writeFile("/sdcard/Download/legacy-proj/drop.txt", "bye");
+  const execContexts = [];
+  const aliasFactory = createToolEngineFactory({
+    loadCore: async () => ({
+      ...core,
+      createNativeExecBridge: () => ({
+        exec: async (req) => ({ stdout: `cwd:${req.cwd}\n`, stderr: "", exitCode: 0, timedOut: false, cancelled: false, resolvedCwd: req.cwd }),
+      }),
+      createToolExecutor: (opts) => {
+        execContexts.push({
+          workingDirectory: opts.workingDirectory,
+          workspaceRoot: opts.workspaceRoot,
+          cwd: opts.getWorkingDirectory(),
+          root: opts.getWorkspaceRoot(),
+        });
+        const real = core.createToolExecutor(opts);
+        return {
+          execute: async (call, ctx) => {
+            if (call.name === "Bash" && opts.executionPort) {
+              const r = await opts.executionPort.run({
+                command: { mode: "shell", command: String(call.input.command) },
+                cwd: opts.getWorkingDirectory(),
+              });
+              return { content: r.stdout.text, isError: r.exitCode !== 0 };
+            }
+            return real.execute(call, ctx);
+          },
+        };
+      },
+    }),
+  });
+  const beforeEngine = await aliasFactory("/mnt/legacy-proj", "alias-session");
+  assert.equal((await beforeEngine.execute({ id: "b1", name: "Bash", arguments: '{"command":"pwd"}' })).errorCode, "mobile.safBashUnsafe");
+  granted = true;
+  const afterEngine = await aliasFactory("/mnt/legacy-proj", "alias-session");
+  assert.notEqual(afterEngine, beforeEngine, "权限放开后工具引擎缓存必须失效重建");
+  assert.deepEqual(execContexts[execContexts.length - 1], {
+    workingDirectory: "/sdcard/Download/legacy-proj",
+    workspaceRoot: "/sdcard/Download/legacy-proj",
+    cwd: "/sdcard/Download/legacy-proj",
+    root: "/sdcard/Download/legacy-proj",
+  });
+  const afterBash = await afterEngine.execute({ id: "b2", name: "Bash", arguments: '{"command":"pwd"}' });
+  assert.equal(afterBash.isError, false);
+  assert.match(afterBash.content, /cwd:\/sdcard\/Download\/legacy-proj/);
+  const deleted = await afterEngine.execute({ id: "d1", name: "Delete", arguments: '{"path":"./drop.txt"}' });
+  assert.equal(deleted.isError, false);
+  assert.equal(core.vfs.existsSync("/sdcard/Download/legacy-proj/drop.txt"), false);
+  assert.match(deleted.content, /已删除：\/sdcard\/Download\/legacy-proj\/drop\.txt$/);
   console.log("tool-boundary-smoke: PASS");
 } finally {
+  delete globalThis.zcodeDevice;
+  delete globalThis.zcodeWorkspace;
   delete globalThis.zcodeGitHttp;
   delete globalThis.zcodeExec;
   unlinkSync(output);

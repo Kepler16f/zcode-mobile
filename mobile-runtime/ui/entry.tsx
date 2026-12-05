@@ -20,16 +20,20 @@ import { installComposerTouchFocus } from "./composer-touch-focus.js";
 import { installJankWitness } from "./jank-witness.js";
 import { installInputRecovery } from "./input-recovery.js";
 import { installNarrowSidebarDrawer } from "./web-mobile-shell.js";
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { AppErrorBoundary, Root, ZCodeIntlProvider, generateMobileDeviceFingerprint, setStreamClientId } from "@zcode/ui";
+import { Root, ZCodeIntlProvider, generateMobileDeviceFingerprint, setStreamClientId } from "@zcode/ui";
+import { AppErrorBoundary } from "@/ErrorBoundary.js";
+import { setMobileTargetController } from "@/settings/mobileTargetController.js";
 import { ChannelClient } from "@zcode/rpc";
 import { RemoteServiceAccess } from "@zcode/client";
 import type { IServiceAccessor } from "@zcode/services";
 
-import { createMobileServices } from "./services.js";
+import { createMobileServices, type MobileRuntime } from "./services.js";
 import type { ModelTargetResolver } from "./provider-target.js";
 import { installMemoryCredentialBridge } from "./credentials.js";
 import { createMobilePlatform } from "./platform.js";
+import { MobileRemoteDesktopManager, type ActiveRemoteRenderBundle } from "./remote-desktop-manager.js";
 import { notSupportedDeferred } from "./stand-in.js";
 
 type Theme = "zai-dark" | "zai-light" | "dark" | "light" | "system";
@@ -118,20 +122,25 @@ function systemDarkPref(): boolean {
   return globalThis.matchMedia?.("(prefers-color-scheme: dark)").matches ?? true;
 }
 
-function FailureScreen({ title, detail }: { title: string; detail: string }) {
+function FailureScreen({ title, detail, loading = false }: { title: string; detail: string; loading?: boolean }) {
   return (
-    <div className="h-dvh min-h-dvh w-screen bg-background text-foreground">
-      <div className="mx-auto flex h-full w-full max-w-lg items-center px-4">
-        <section className="w-full rounded-xl border border-card-border bg-card p-5">
+    <div
+      className="h-dvh min-h-dvh w-screen overflow-y-auto bg-background px-4 py-6 text-foreground"
+      data-zcode-failure-screen={loading ? undefined : "true"}
+    >
+      <div className="mx-auto flex min-h-full w-full max-w-lg items-center">
+        <section className="w-full rounded-xl border border-card-border bg-card p-5 shadow-sm">
           <div className="flex items-center gap-3">
-            <span className="size-2 rounded-full bg-destructive" />
+            <span className="size-2 shrink-0 rounded-full bg-destructive" />
             <h1 className="text-ui-xs font-medium">{title}</h1>
           </div>
           {/* 端侧首屏失败必须把原因写在屏幕上：只有 console 的话，装到手机上什么也回收不到。 */}
-          <p className="mt-2 break-all text-ui-xs/relaxed text-foreground-subtle">{detail}</p>
+          <p className="mt-2 max-h-40 overflow-auto break-words font-mono text-ui-xs/relaxed text-destructive">
+            {detail}
+          </p>
           <button
             type="button"
-            className="mt-4 rounded-lg border border-border bg-surface px-3 py-2 text-ui-xs text-foreground-subtle"
+            className="mt-4 rounded-lg border border-border bg-surface px-3 py-2 text-ui-xs text-foreground"
             onClick={() => window.location.reload()}
           >
             重试
@@ -164,68 +173,48 @@ function hideBooting() {
   setTimeout(() => el.remove(), 240);
 }
 
-/**
- * 启动屏的交棒点（启动体验修复，用户报"刚启动能进设置但每个选项点不动"）。
- *
- * 此前 hideBooting() 在 root.render() 调用后立刻执行，而 React 18 的首次提交是
- * 异步调度的：真机上从"启动屏撤掉"到"第一帧真正画出来"之间是一段既没有可见启动态、
- * 又没有任何可点目标的空窗，用户的第一次点击就落在这里（点哪都没反应），而主线程
- * 正忙的启动窗口会把这种"点了没反应"一直延续到挂载风暴结束。
- *
- * 现在改成事件驱动交棒：监听 #root 的首次提交（childList 出现节点）→ 下一帧撤启动屏。
- * 不猜时长（没有定时器兜路）："正在启动…"一直显示到真的有 UI 画出来为止；提交前
- * 点不出东西，屏幕上是诚实的启动态。提交后（例如启动失败或错误边界兜底）撤屏路径
- * 与之前一致。React 一直没提交（模块求值就崩了）时 ui.html 的全局错误处理会把原因
- * 写进仍在屏上的 #booting——比旧路径"启动屏已撤、错误没地方写"更能回收现场。
- */
-function armSplashHandoff() {
-  const host = document.getElementById("root");
-  if (!host) return;
-  // 0.11.4（用户点名"宁可开屏动画长一点，也不要点进去用不了"）：交臂条件从
-  // "首帧已画"升级为"主线程有余量"——首帧后仍有一段启动风暴（RPC 级联/服务装配/
-  // React 效应级联）占满主线程，期间点击全部排队，用户看到的是"能进设置但点不动"。
-  // 现在等**连续两帧都轻**（帧耗时 < 100ms）才撤启动屏；requestIdleCallback 让出或
-  // 8s 硬顶兜底（防挂死）；boot 失败路径照旧立即撤屏让错误可见。
-  let mo: MutationObserver | null = null;
-  let settled = false;
-  const settleNow = () => {
-    if (settled) return;
-    settled = true;
-    mo?.disconnect();
-    globalThis.clearTimeout(cap);
-    hideBooting();
+const BOOT_READY_SELECTOR = [
+  "[data-workspace-shell]",
+  '[data-testid="welcome-screen"]',
+  '[data-testid="onboarding-page"]',
+  '[data-testid="settings-page"]',
+  '[data-zcode-failure-screen="true"]',
+  '[data-app-error-fallback="true"]',
+].join(",");
+
+function armSplashHandoff(host: HTMLElement): void {
+  let framePending = false;
+  let previousFrame: number | null = null;
+  let responsiveFrames = 0;
+
+  const schedule = () => {
+    if (framePending) return;
+    framePending = true;
+    requestAnimationFrame(checkFrame);
   };
-  const cap = globalThis.setTimeout(() => settleNow(), 8000);
-  const lightFrame = () =>
-    new Promise<boolean>((resolve) => {
-      const t0 = performance.now();
-      requestAnimationFrame(() => requestAnimationFrame(() => resolve(performance.now() - t0 < 100)));
-    });
-  const idleOrTimeout = new Promise<void>((resolve) => {
-    const ric = (globalThis as { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => void })
-      .requestIdleCallback;
-    if (typeof ric === "function") ric(() => resolve(), { timeout: 6000 });
-    else globalThis.setTimeout(resolve, 600);
-  });
-  const waitInteractive = async () => {
-    for (;;) {
-      if (await lightFrame()) break;
-      // 轻帧迟迟不来时由 idle/超时放行（8s 硬顶是最后的兜底线）。
-      const raced = await Promise.race([idleOrTimeout.then(() => true), lightFrame()]);
-      if (raced) break;
+
+  const checkFrame = (now: number) => {
+    framePending = false;
+    if (!host.querySelector(BOOT_READY_SELECTOR)) {
+      // 过渡页可能替换已提交的子树，等下一次提交重新开始计帧。
+      previousFrame = null;
+      responsiveFrames = 0;
+      return;
     }
-    settleNow();
+    responsiveFrames = previousFrame !== null && now - previousFrame < 100 ? responsiveFrames + 1 : 0;
+    previousFrame = now;
+    if (responsiveFrames >= 3) {
+      observer.disconnect();
+      hideBooting();
+      return;
+    }
+    schedule();
   };
-  const settle = () => {
-    mo?.disconnect();
-    mo = null;
-    void waitInteractive();
-  };
-  const observer: MutationObserver = new MutationObserver(settle);
-  mo = observer;
-  observer.observe(host, { childList: true });
-  // 热重载/二次 boot 时 #root 可能已经有子树：直接走同一出口。
-  if (host.childElementCount) settle();
+
+  // 空闲回调及启动超时都不能证明界面可用，让实际提交和后续连续帧决定交棒。
+  const observer = new MutationObserver(schedule);
+  observer.observe(host, { childList: true, subtree: true });
+  schedule();
 }
 
 /**
@@ -265,7 +254,7 @@ export async function bootMobileUi(overrides: { agentModelTargets?: ModelTargetR
   installJankWitness();
   installInputRecovery();
   // 竖屏侧栏抽屉（0.3.8）：窄屏把 #sidebar 投影成覆盖层抽屉 + 接管上游切换按钮。
-  // 观察器在 React 挂载后才找得到 #sidebar，所以这条可以在 root.render 之前挂（内部是 rAF 轮询）。
+  // 方向由 CSS 投影，观察器只为工作区及弹层的状态变化同步原生返回状态。
   installNarrowSidebarDrawer();
   const root = createRoot(host);
   applyTheme();
@@ -278,6 +267,7 @@ export async function bootMobileUi(overrides: { agentModelTargets?: ModelTargetR
   const deviceId = fingerprint();
   setStreamClientId(deviceId);
 
+  let runtime: MobileRuntime;
   let services: IServiceAccessor;
   let meta: {
     fsEngine: string;
@@ -301,7 +291,7 @@ export async function bootMobileUi(overrides: { agentModelTargets?: ModelTargetR
   }
   try {
     say("装配端侧服务");
-    const runtime = await createMobileServices({
+    runtime = await createMobileServices({
       initSqlJs: (globalThis as { initSqlJs?: unknown }).initSqlJs as never,
       wasmFile: "./sql-wasm.wasm",
       deviceId,
@@ -331,15 +321,264 @@ export async function bootMobileUi(overrides: { agentModelTargets?: ModelTargetR
     return;
   }
 
+  const localPlatform = createMobilePlatform();
+  const remoteManager = new MobileRemoteDesktopManager({
+    apiClient: runtime.officialApiClient,
+    credentialService: runtime.credentialService,
+    oauthService: runtime.oauthService,
+    localPlatform,
+    deviceId,
+  });
+  setMobileTargetController(remoteManager);
+
+  const localLoadingFallback = (
+    <FailureScreen
+      title="端侧运行时"
+      loading
+      detail={[
+        `fs=${meta.fsEngine} · sqlite=${meta.sqliteEngine} · 会话持久化=${meta.sessionStoreEngine ?? "未启用"}`,
+        `未接入 ${meta.stubbed.length} 个服务面：${meta.stubbed.join("、")}`,
+        ...(meta.degraded.length ? [`服务不可用：${meta.degraded.map((d) => `${d.name} —— ${d.error}`).join("；")}`] : []),
+        ...(meta.agentLog.length ? [`对话记录：${meta.agentLog.slice(-3).join(" / ")}`] : []),
+      ].join("\n")}
+    />
+  );
+
   // 启动屏交棒改为事件驱动（见 armSplashHandoff）：先挂好观察器再 render，
   // 首帧提交后的下一帧才撤"正在启动…"——不再在第一帧画出来之前就撤屏留空窗。
-  armSplashHandoff();
+  armSplashHandoff(host);
   root.render(
     <AppErrorBoundary>
-      <ZCodeIntlProvider settingService={services.settingService} broadcastService={services.broadcastService}>
+      <MobileAppShell
+        localServices={services}
+        localPlatform={localPlatform}
+        remoteManager={remoteManager}
+        localLoadingFallback={localLoadingFallback}
+      />
+    </AppErrorBoundary>,
+  );
+}
+
+function formatRemoteStatusLabel(status: ActiveRemoteRenderBundle["status"]): string {
+  switch (status) {
+    case "paired":
+      return "已连接";
+    case "connecting":
+    case "authenticating":
+    case "waiting":
+      return "正在连接";
+    case "reconnecting":
+      return "正在重连";
+    case "error":
+      return "连接异常";
+    default:
+      return "已断开";
+  }
+}
+
+const DEFAULT_CONVERSATION_WORKSPACE_RE = /(?:^|[\\/])\.zcode[\\/]workspace[\\/]default[\\/]?$/i;
+
+function resolveRemoteInitialWorkspacePurpose(
+  bundle: ActiveRemoteRenderBundle,
+): "conversation" | "project" | undefined {
+  const bridge = bundle.bridge;
+  if (!bridge) return undefined;
+  if (bridge.workspacePurpose === "conversation") return "conversation";
+  const matched = bundle.workspaces.find(
+    (item) =>
+      (bridge.workspaceIdentity && item.workspaceIdentity === bridge.workspaceIdentity) ||
+      item.workspacePath === bridge.workspacePath,
+  );
+  if (matched?.workspacePurpose === "conversation") return "conversation";
+  if (DEFAULT_CONVERSATION_WORKSPACE_RE.test(bridge.workspacePath.trim())) {
+    return "conversation";
+  }
+  return bridge.workspacePurpose ?? matched?.workspacePurpose;
+}
+
+function RemoteStatusPill({
+  bundle,
+  remoteManager,
+}: {
+  bundle: ActiveRemoteRenderBundle;
+  remoteManager: MobileRemoteDesktopManager;
+}) {
+  if (bundle.status === "paired") {
+    return null;
+  }
+  const statusText = formatRemoteStatusLabel(bundle.status);
+  return (
+    <div
+      className="flex w-full shrink-0 items-center justify-between gap-2 border-b border-border bg-card px-3 py-1.5 text-foreground"
+      data-testid="remote-desktop-status-banner"
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        <span
+          className={`size-2 shrink-0 rounded-full ${
+            bundle.status === "error" || bundle.status === "disconnected"
+              ? "bg-destructive"
+              : "animate-pulse bg-amber-500"
+          }`}
+        />
+        <span className="truncate text-ui-xs text-foreground">
+          {bundle.deviceName} · {statusText}
+        </span>
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5">
+        <button
+          type="button"
+          className="rounded px-2 py-1 text-ui-2xs font-medium text-primary hover:bg-surface-hover"
+          onClick={() => void remoteManager.retryActiveConnection()}
+        >
+          重试
+        </button>
+        <button
+          type="button"
+          className="rounded px-2 py-1 text-ui-2xs text-foreground-subtle hover:bg-surface-hover"
+          onClick={() => remoteManager.selectLocal()}
+        >
+          切回本机
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function RemoteConnectingCard({
+  bundle,
+  remoteManager,
+}: {
+  bundle: ActiveRemoteRenderBundle;
+  remoteManager: MobileRemoteDesktopManager;
+}) {
+  const statusText = formatRemoteStatusLabel(bundle.status);
+  const busy = bundle.status === "connecting" || bundle.status === "authenticating" || bundle.status === "waiting" || bundle.status === "reconnecting";
+  return (
+    <div
+      className="h-dvh min-h-dvh w-screen overflow-y-auto bg-background px-4 py-6 text-foreground"
+      data-zcode-remote-connecting="true"
+    >
+      <div className="mx-auto flex min-h-full w-full max-w-md items-center justify-center">
+        <section className="w-full rounded-xl border border-card-border bg-card p-5 shadow-sm">
+          <div className="flex items-center gap-2.5">
+            <span
+              className={`size-2.5 shrink-0 rounded-full ${
+                bundle.status === "error" || bundle.status === "disconnected"
+                  ? "bg-destructive"
+                  : "animate-pulse bg-amber-500"
+              }`}
+            />
+            <h1 className="truncate text-ui-sm font-medium text-foreground">
+              {bundle.deviceName} · {statusText}
+            </h1>
+          </div>
+          <p className="mt-2 max-h-40 overflow-auto break-words text-ui-xs/relaxed text-foreground-subtle">
+            {bundle.errorMessage
+              ? bundle.errorMessage
+              : busy
+                ? "正在通过本机 ZCode 凭据与桌面建立实时通道并同步工作区..."
+                : "当前与桌面端的连接已断开，可一键重连或切回本机继续使用。"}
+          </p>
+          <div className="mt-4 flex flex-wrap gap-2">
+            <button
+              type="button"
+              className="rounded-lg bg-primary px-3 py-2 text-ui-xs font-medium text-primary-foreground"
+              onClick={() => void remoteManager.retryActiveConnection()}
+            >
+              重试连接
+            </button>
+            <button
+              type="button"
+              className="rounded-lg border border-border bg-surface px-3 py-2 text-ui-xs text-foreground"
+              onClick={() => void remoteManager.scanAndConnect()}
+            >
+              扫码重连
+            </button>
+            <button
+              type="button"
+              className="rounded-lg border border-border bg-surface px-3 py-2 text-ui-xs text-foreground-subtle"
+              onClick={() => void remoteManager.openWebFallback(bundle.deviceKey)}
+            >
+              网页模式
+            </button>
+            <button
+              type="button"
+              className="ml-auto rounded-lg border border-border bg-surface px-3 py-2 text-ui-xs text-foreground-subtle"
+              onClick={() => remoteManager.selectLocal()}
+            >
+              切回本机
+            </button>
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}
+
+function sameRenderBundle(
+  a: ActiveRemoteRenderBundle | null,
+  b: ActiveRemoteRenderBundle | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.deviceKey === b.deviceKey &&
+    a.deviceName === b.deviceName &&
+    a.status === b.status &&
+    a.errorMessage === b.errorMessage &&
+    a.services === b.services &&
+    a.platform === b.platform &&
+    a.bridge === b.bridge &&
+    a.workspaces === b.workspaces
+  );
+}
+
+function MobileAppShell({
+  localServices,
+  localPlatform,
+  remoteManager,
+  localLoadingFallback,
+}: {
+  localServices: IServiceAccessor;
+  localPlatform: ReturnType<typeof createMobilePlatform>;
+  remoteManager: MobileRemoteDesktopManager;
+  localLoadingFallback: React.ReactNode;
+}) {
+  const [bundle, setBundle] = useState<ActiveRemoteRenderBundle | null>(() => remoteManager.getActiveRenderBundle());
+
+  useEffect(() => {
+    const syncBundle = () => {
+      const next = remoteManager.getActiveRenderBundle();
+      setBundle((prev) => (sameRenderBundle(prev, next) ? prev : next));
+    };
+    syncBundle();
+    return remoteManager.subscribe(syncBundle);
+  }, [remoteManager]);
+
+  useEffect(() => {
+    // 冷启动后延后 4s 再拉取同账号在线桌面设备列表，避免抢占首屏与侧栏首次交互窗口
+    const timer = globalThis.setTimeout(() => {
+      const ric = (globalThis as { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => void })
+        .requestIdleCallback;
+      if (typeof ric === "function") {
+        ric(() => void remoteManager.refreshAccountDevices(), { timeout: 2000 });
+      } else {
+        void remoteManager.refreshAccountDevices();
+      }
+    }, 4000);
+    return () => globalThis.clearTimeout(timer);
+  }, [remoteManager]);
+
+  if (bundle === null) {
+    return (
+      <ZCodeIntlProvider
+        settingService={localServices.settingService}
+        broadcastService={localServices.broadcastService}
+      >
         <Root
-          services={services}
-          platform={createMobilePlatform()}
+          key="local"
+          services={localServices}
+          platform={localPlatform}
           restoreSession
           allowOpenWorkspace
           // 0.3.7：不再传 preferDirectoryBrowser —— 打开工作区走 platform.selectDirectory()
@@ -347,21 +586,76 @@ export async function bootMobileUi(overrides: { agentModelTargets?: ModelTargetR
           // 目录浏览器，而那棵树只有应用私有的 /work，装机反馈"选择工作区没用系统文件管理器"即此。
           supportsEmbeddedBrowser={false}
           allowRemoteWorkspace={false}
-          initialWorkspaceLoadingFallback={
-            <FailureScreen
-              title="端侧运行时"
-              detail={[
-                `fs=${meta.fsEngine} · sqlite=${meta.sqliteEngine} · 会话持久化=${meta.sessionStoreEngine ?? "未启用"}`,
-                `未接入 ${meta.stubbed.length} 个服务面：${meta.stubbed.join("、")}`,
-                ...(meta.degraded.length ? [`服务不可用：${meta.degraded.map((d) => `${d.name} —— ${d.error}`).join("；")}`] : []),
-                // 对话真正跑起来以后，这块只在它出错时多出几行；没事的时候不多占屏幕。
-                ...(meta.agentLog.length ? [`对话记录：${meta.agentLog.slice(-3).join(" / ")}`] : []),
-              ].join("\n")}
-            />
-          }
+          initialWorkspaceLoadingFallback={localLoadingFallback}
         />
       </ZCodeIntlProvider>
-    </AppErrorBoundary>,
+    );
+  }
+
+  if (
+    !bundle.services ||
+    !bundle.platform ||
+    !bundle.bridge ||
+    bundle.status === "error" ||
+    bundle.status === "disconnected"
+  ) {
+    return <RemoteConnectingCard bundle={bundle} remoteManager={remoteManager} />;
+  }
+
+  const initialWorkspacePurpose = resolveRemoteInitialWorkspacePurpose(bundle);
+
+  return (
+    <div className="flex h-dvh w-screen flex-col overflow-hidden" data-mobile-remote-surface="true">
+      <RemoteStatusPill bundle={bundle} remoteManager={remoteManager} />
+      <div className="relative min-h-0 flex-1 overflow-hidden" data-mobile-remote-root-host="true">
+        <AppErrorBoundary
+          resetKeys={[bundle.deviceKey, bundle.bridge.bridgeSessionId]}
+          extraActions={
+            <>
+              <button
+                type="button"
+                className="inline-flex h-9 items-center justify-center rounded-md border border-border bg-surface px-3 text-ui-sm font-medium text-foreground"
+                onClick={() => void remoteManager.retryActiveConnection()}
+              >
+                重试连接
+              </button>
+              <button
+                type="button"
+                className="inline-flex h-9 items-center justify-center rounded-md border border-border bg-surface px-3 text-ui-sm text-foreground-subtle"
+                onClick={() => void remoteManager.openWebFallback(bundle.deviceKey)}
+              >
+                网页模式
+              </button>
+            </>
+          }
+        >
+          <ZCodeIntlProvider
+            settingService={bundle.services.settingService}
+            broadcastService={bundle.services.broadcastService}
+          >
+            <Root
+              key={`remote:${bundle.deviceKey}:${bundle.bridge.bridgeSessionId}`}
+              services={bundle.services}
+              platform={bundle.platform}
+              isRemoteDesktopMode
+              remoteDesktopWorkspaces={bundle.workspaces}
+              onRemoteDesktopSwitchWorkspace={(workspaceKey, taskId) => {
+                void remoteManager.switchRemoteWorkspace(workspaceKey, taskId);
+              }}
+              initialWorkspaceAbsPath={bundle.bridge.workspacePath}
+              initialWorkspaceIdentity={bundle.bridge.kind === "remote" ? bundle.bridge.workspaceIdentity : undefined}
+              initialWorkspacePurpose={initialWorkspacePurpose}
+              initialTaskId={bundle.bridge.initialTaskId}
+              restoreSession={false}
+              allowOpenWorkspace={false}
+              supportsEmbeddedBrowser={false}
+              allowRemoteWorkspace={false}
+              assistantCodeCommentCardsEnabled
+            />
+          </ZCodeIntlProvider>
+        </AppErrorBoundary>
+      </div>
+    </div>
   );
 }
 

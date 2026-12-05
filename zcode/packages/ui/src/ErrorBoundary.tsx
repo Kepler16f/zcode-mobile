@@ -1,3 +1,4 @@
+/* oxlint-disable eslint(max-lines) */
 import { Component } from "react";
 import type { ErrorInfo, ReactNode } from "react";
 import type { Locale } from "@zcode/shared";
@@ -9,13 +10,16 @@ import { logger } from "@/logger.js";
 import { reportReactErrorToArms } from "@/lib/reactErrorArmsTelemetry.js";
 import { cn } from "@/components/lib/utils.js";
 import { Button } from "@/components/ui/button.js";
-import { AlertTriangleIcon, RefreshCw } from "lucide-react";
+import { getMobileTargetController } from "@/settings/mobileTargetController.js";
+import { AlertTriangleIcon, RefreshCw, Smartphone } from "lucide-react";
 
 interface AppErrorBoundaryProps {
   children: ReactNode;
   isDesktop?: boolean;
   isMacDesktop?: boolean;
   isWindowsDesktop?: boolean;
+  resetKeys?: readonly unknown[];
+  extraActions?: ReactNode;
   /**
    * React 错误边界捕获的异常不会冒泡到 window.onerror，监控 SDK默认收不到。
    * Desktop 等宿主可传入此回调，将 React 错误边界捕获的异常转发到监控 SDK。
@@ -100,11 +104,43 @@ function haveResetKeysChanged(
   return previousKeys.some((previousKey, index) => !Object.is(previousKey, nextKeys[index]));
 }
 
+function MobileSwitchLocalButton({
+  onReset,
+  size,
+  testId,
+}: {
+  onReset: () => void;
+  size?: "sm";
+  testId: string;
+}) {
+  const mobileController = getMobileTargetController();
+  if (mobileController?.getSnapshot().activeMode !== "remote") {
+    return null;
+  }
+  const label = resolveBoundaryLocale() === "zh-CN" ? "切回本机" : "Switch to Local";
+  return (
+    <Button
+      type="button"
+      size={size}
+      variant="outline"
+      data-testid={testId}
+      onClick={() => {
+        mobileController.selectLocal();
+        onReset();
+      }}
+    >
+      <Smartphone className={size === "sm" ? "size-3.5" : "size-4"} />
+      {label}
+    </Button>
+  );
+}
+
 function ErrorFallback({
   error,
   componentStack,
   onReset,
   onReload,
+  extraActions,
   isDesktop,
   isMacDesktop,
   isWindowsDesktop,
@@ -113,6 +149,7 @@ function ErrorFallback({
   componentStack: string;
   onReset: () => void;
   onReload: () => void;
+  extraActions?: ReactNode;
   isDesktop?: boolean;
   isMacDesktop?: boolean;
   isWindowsDesktop?: boolean;
@@ -126,13 +163,14 @@ function ErrorFallback({
       isMacDesktop={isMacDesktop}
       isWindowsDesktop={isWindowsDesktop}
     >
-      <div className="flex h-full min-h-0 justify-center overflow-y-auto p-6">
+      <div className="flex h-full min-h-0 justify-center overflow-y-auto px-4 py-6 sm:p-6">
         <div
           role="alert"
+          data-app-error-fallback="true"
           // 错误信息和组件堆栈可能非常长，之前外层不可滚动会把内容挤出视口，
           // 用户既看不完堆栈，也点不到“重试/刷新”按钮。这里让 fallback 卡片固定从顶部开始，
           // 并配合外层纵向滚动，确保窗口再小也能完整访问全部操作。
-          className="w-full max-w-xl self-start rounded-3xl border border-destructive/20 bg-surface-alt p-6 shadow-sm"
+          className="w-full max-w-xl self-start rounded-3xl border border-destructive/30 bg-card p-5 shadow-sm sm:p-6"
         >
           <div className="flex size-10 items-center justify-center rounded-2xl bg-destructive/10 text-destructive">
             <AlertTriangleIcon className="size-5" />
@@ -141,11 +179,11 @@ function ErrorFallback({
           <h1 className="mt-4 text-lg font-semibold text-foreground">
             {formatBoundaryMessage("appError.title")}
           </h1>
-          <p className="mt-2 text-ui-base leading-6 text-on-surface-muted">
+          <p className="mt-2 text-ui-base leading-6 text-foreground-subtle">
             {formatBoundaryMessage("appError.description")}
           </p>
 
-          <div className="mt-4 rounded-2xl border border-border bg-background px-3 py-2 font-mono text-ui-base leading-5 text-on-surface-muted">
+          <div className="mt-4 max-h-40 overflow-auto rounded-2xl border border-border bg-background px-3 py-2 font-mono text-ui-base leading-5 break-words text-destructive">
             {errorSummary}
           </div>
 
@@ -157,18 +195,20 @@ function ErrorFallback({
               <RefreshCw />
               {formatBoundaryMessage("appError.reload")}
             </Button>
+            <MobileSwitchLocalButton onReset={onReset} testId="error-fallback-switch-local" />
+            {extraActions}
           </div>
 
-          <p className="mt-4 text-ui-base leading-5 text-on-surface-muted">
+          <p className="mt-4 text-ui-base leading-5 text-foreground-subtle">
             {formatBoundaryMessage("appError.hint")}
           </p>
 
           {componentStack ? (
             <details className="mt-4 rounded-2xl border border-border bg-background px-3 py-2">
-              <summary className="cursor-pointer text-ui-base font-medium text-on-surface-muted">
+              <summary className="cursor-pointer text-ui-base font-medium text-foreground-subtle">
                 {formatBoundaryMessage("appError.details")}
               </summary>
-              <pre className="mt-2 max-h-[40vh] overflow-auto whitespace-pre-wrap break-words text-ui-base leading-5 text-on-surface-muted">
+              <pre className="mt-2 max-h-[40vh] overflow-auto whitespace-pre-wrap break-words text-ui-base leading-5 text-foreground-subtle">
                 {/* 组件堆栈展开后会瞬间增高，限制 pre 高度并独立滚动，
                     避免 details 撑满全屏导致主操作区被挤出可视区域。 */}
                 {componentStack.trim()}
@@ -249,6 +289,11 @@ function ScopedErrorFallback({
           <RefreshCw />
           {formatBoundaryMessage("appError.reload")}
         </Button>
+        <MobileSwitchLocalButton
+          size="sm"
+          onReset={onReset}
+          testId="scoped-error-fallback-switch-local"
+        />
       </div>
       <p className="mt-3 text-ui-base leading-5 text-foreground-subtle">
         {formatBoundaryMessage("appError.sectionHint")}
@@ -332,6 +377,15 @@ export class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorB
     this.setState({ componentStack: errorInfo.componentStack ?? "" });
   }
 
+  override componentDidUpdate(previousProps: AppErrorBoundaryProps) {
+    if (this.state.error && haveResetKeysChanged(previousProps.resetKeys, this.props.resetKeys)) {
+      this.setState({
+        error: null,
+        componentStack: "",
+      });
+    }
+  }
+
   private handleReset = () => {
     this.setState({
       error: null,
@@ -356,6 +410,7 @@ export class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorB
         componentStack={this.state.componentStack}
         onReset={this.handleReset}
         onReload={this.handleReload}
+        extraActions={this.props.extraActions}
         isDesktop={this.props.isDesktop}
         isMacDesktop={this.props.isMacDesktop}
         isWindowsDesktop={this.props.isWindowsDesktop}

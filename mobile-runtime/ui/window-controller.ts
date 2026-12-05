@@ -281,8 +281,18 @@ export function createMobileWindowControllerService(options: {
    * 那些行已经在里面了。
    */
   async function sendSnapshot(subscriptionId: string, topic: WindowHostControllerTopic): Promise<void> {
+    await yieldToInput();
+    if (!subscriptions.has(subscriptionId)) return;
     const state = topicStates[topic];
     const watched = Array.from(scopes.values());
+    const tasks =
+      topic === CONTROLLER_TASKS_INDEX_TOPIC
+        ? (await Promise.all(watched.map((scope) => rowsOf(scope)))).flat()
+        : [];
+    if (topic === CONTROLLER_TASKS_INDEX_TOPIC) {
+      await yieldToInput();
+      if (!subscriptions.has(subscriptionId)) return;
+    }
     const frame =
       topic === CONTROLLER_TASKS_INDEX_TOPIC
         ? {
@@ -297,7 +307,7 @@ export function createMobileWindowControllerService(options: {
               snapshot: {
                 protocolVersion: 1,
                 logEpoch: state.logEpoch,
-                tasks: (await Promise.all(watched.map((scope) => rowsOf(scope)))).flat(),
+                tasks,
               },
             },
           }

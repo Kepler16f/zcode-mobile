@@ -333,6 +333,14 @@ await context.addInitScript(() => {
     }
   });
   mo.observe(document, { childList: true, subtree: true });
+  new MutationObserver(() => {
+    if (globalThis.__splashReadyAtHandoff === undefined &&
+        document.getElementById("booting")?.classList.contains("leaving")) {
+      globalThis.__splashReadyAtHandoff = Boolean(document.querySelector(
+        '#root :is([data-workspace-shell], [data-testid="onboarding-page"], [data-testid="welcome-screen"])',
+      ));
+    }
+  }).observe(document, { attributes: true, attributeFilter: ["class"], subtree: true });
 });
 const t0 = Date.now();
 await page.goto(`http://127.0.0.1:${port}/?devCredentials=1&mode=stream&override=1`, {
@@ -356,9 +364,7 @@ for (let i = 0; i < 150; i++) {
   }
   await page.waitForTimeout(120);
 }
-// B2：首次提交那一刻启动屏还在（事件驱动交臂，不在提交前抢跑）；交臂时机＝主线程
-// 有余量（连续轻帧/idle）或 8s 硬顶——0.11.4 起交臂条件从"首帧已画"升级为"可交互"，
-// 用户点名"宁可开屏动画长一点，也不要点进去用不了"。
+// B2：启动屏要覆盖首次提交，直到可交互界面真正出现。
 const shellGoneAt = Date.now();
 let handoffOk = false;
 let handoffDetail = "";
@@ -373,7 +379,8 @@ for (let i = 0; i < 95; i++) {
 const sample = await page.evaluate(() => globalThis.__splashHandoffSample);
 check("B2a 首次提交时启动屏仍在屏（撤屏挂在提交事件上，不抢跑）",
   Boolean(sample?.present) && sample?.leaving === false, JSON.stringify(sample));
-check("B2b 启动屏在主线程有余量后才交臂（≤8s 硬顶，宁久勿死）", handoffOk, handoffDetail);
+check("B2b 启动屏交棒时已有工作区、引导或登录界面", handoffOk &&
+  await page.evaluate(() => globalThis.__splashReadyAtHandoff === true), handoffDetail);
 
 // 开抽屉（真手势）→ 进设置。
 const swipeOpen = async () => {
@@ -396,6 +403,39 @@ for (let i = 0; i < 10; i++) {
   });
   if (open) break;
 }
+
+await page.waitForFunction(() => {
+  const scrim = document.getElementById("zcode-narrow-scrim");
+  return scrim && getComputedStyle(scrim).display !== "none";
+});
+await page.setViewportSize({ width: 915, height: 410 });
+await page.waitForFunction(() => {
+  const panel = document.getElementById("sidebar");
+  const scrim = document.getElementById("zcode-narrow-scrim");
+  return panel && getComputedStyle(panel).position !== "fixed" && scrim && getComputedStyle(scrim).display === "none";
+});
+const composer = page.locator('[data-testid="v4-composer-input"]');
+await composer.fill("旋转后保留的草稿");
+await page.setViewportSize({ width: 393, height: 851 });
+await page.waitForFunction(() => {
+  const panel = document.getElementById("sidebar");
+  const shell = panel?.closest("[data-workspace-shell]");
+  const scrim = document.getElementById("zcode-narrow-scrim");
+  const drawerOpen = shell?.getAttribute("data-zcode-sidebar-visible") === "1";
+  const scrimVisible = scrim !== null && getComputedStyle(scrim).display !== "none";
+  // CSS 会先应用竖屏布局，遮罩在下一帧跟随 React；等同步完成后再选择点击目标。
+  return panel && getComputedStyle(panel).position === "fixed" && drawerOpen === scrimVisible;
+});
+const drawerOpen = await page.evaluate(() => {
+  const scrim = document.getElementById("zcode-narrow-scrim");
+  return scrim && getComputedStyle(scrim).display !== "none";
+});
+if (drawerOpen) await page.locator("#zcode-narrow-scrim").tap({ position: { x: 350, y: 120 } });
+await composer.tap();
+check("B2c 横竖屏往返后侧栏和会话可触摸，草稿保留",
+  (await composer.textContent())?.includes("旋转后保留的草稿") === true &&
+  await composer.evaluate((el) => el === document.activeElement || el.contains(document.activeElement)));
+await swipeOpen();
 await page.locator('[data-testid="task-settings-button"]').first().click({ timeout: 8000 }).catch(() => {});
 let entered = false;
 for (let i = 0; i < 100; i++) {
@@ -472,6 +512,30 @@ for (let attempt = 0; attempt < 3 && !tapOk; attempt++) {
 }
 check("B4 真触摸点分区导航在 2.5s 内生效", tapOk, tapDetail);
 check("B5 浏览器全程无未捕获异常", bootErrors.length === 0, bootErrors.slice(0, 2).join(" | "));
+
+// 模拟入口脚本仍在加载，确认等待超过阈值时可重试，启动遮挡仍在。
+const slowPage = await context.newPage();
+let releaseEntry;
+const entryGate = new Promise((resolve) => { releaseEntry = resolve; });
+await slowPage.route("**/entry.js", async (route) => {
+  await entryGate;
+  await route.abort().catch(() => {});
+});
+try {
+  await slowPage.clock.install();
+  await slowPage.goto(`http://127.0.0.1:${port}/?devCredentials=1`, { waitUntil: "commit" });
+  await slowPage.waitForFunction(() => document.readyState !== "loading");
+  await slowPage.clock.fastForward(8100);
+  const slowBoot = await slowPage.evaluate(() => ({
+    masked: !document.querySelector("#booting").classList.contains("leaving"),
+    canRetry: !document.querySelector("#boot-retry").hidden,
+    rootEmpty: !document.getElementById("root").childElementCount,
+  }));
+  check("B6 慢启动仍显示启动屏并提供重试", slowBoot.masked && slowBoot.canRetry && slowBoot.rootEmpty);
+} finally {
+  releaseEntry();
+  await slowPage.close();
+}
 
 await browser.close();
 await dev.close();

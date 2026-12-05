@@ -41,7 +41,7 @@ const BROWSER_TOOL = "Browser";
 
 /** core bundle 的运行时位置：相对 entry.js（assets/ui/）→ assets/mobile/dist/zcode-core.mobile.js。 */
 const CORE_BUNDLE_HREF = "../mobile/dist/zcode-core.mobile.js";
-import { localWorkspacePath } from "../compat/workspace-aliases.mjs";
+import { canonicalWorkspacePath, refreshWorkspaceAliases, subscribeWorkspaceAliases } from "../compat/workspace-aliases.mjs";
 
 /** 工具结果回给模型的截断上限：单次 Grep 全文命中能到几百 KB，原样喂回去会把下一轮请求撑爆。 */
 export const TOOL_RESULT_MAX_CHARS = 20_000;
@@ -225,6 +225,17 @@ export function createToolEngineFactory(
   };
   armBrowserFlagListener();
 
+  let aliasListenerArmed = false;
+  const armAliasListener = () => {
+    if (aliasListenerArmed) return;
+    aliasListenerArmed = true;
+    subscribeWorkspaceAliases(() => {
+      engines.clear();
+      say("工作区路径别名变化：工具引擎缓存已失效，下一轮按最新目录重建");
+    });
+  };
+  armAliasListener();
+
   const coreOnce = () => {
     if (!corePromise) {
       corePromise = loadCore().then((core) => {
@@ -239,7 +250,7 @@ export function createToolEngineFactory(
   };
 
   const build = async (workspacePath: string): Promise<ToolEngine | null> => {
-    workspacePath = localWorkspacePath(workspacePath);
+    workspacePath = canonicalWorkspacePath(workspacePath);
     const core = await coreOnce();
     if (!core) return null;
     try {
@@ -280,12 +291,13 @@ export function createToolEngineFactory(
             const input = (raw ?? {}) as { path?: unknown; recursive?: unknown };
             const rawPath = typeof input.path === "string" ? input.path.trim() : "";
             if (!rawPath) throw new Error("path 不能为空");
-            // 路径归一与文件工具同一语义：相对路径按工作区根解析（vfs 的根就是 /work 或 /mnt/<名>）。
-            const resolved = rawPath.startsWith("/") ? rawPath : `${workspacePath}/${rawPath}`;
-            fileSystemPort.removePath({ path: resolved,
+            // 路径归一与文件工具共用 FileSystemPort.removePath（相对路径按当前工作区根解析）。
+            const removed = (await fileSystemPort.removePath({
+              path: rawPath,
               recursive: input.recursive === true,
               force: false,
-            });
+            })) as { path?: string } | undefined;
+            const resolved = removed?.path ?? rawPath;
             return `已删除：${resolved}${input.recursive === true ? "（递归）" : ""}`;
           },
         },
@@ -442,6 +454,7 @@ export function createToolEngineFactory(
         workingDirectory: workspacePath,
         workspaceRoot: workspacePath,
         getWorkingDirectory: () => workspacePath,
+        getWorkspaceRoot: () => workspacePath,
         readFileState: new Map(),
         clientMode: "desktop-continuous",
         embeddedSearchBackend: "internal-cli",
@@ -695,11 +708,13 @@ export function createToolEngineFactory(
   };
 
   return (workspacePath: string, sessionId?: string) => {
+    if (workspacePath.startsWith("/mnt/")) refreshWorkspaceAliases();
+    const resolvedWorkspacePath = canonicalWorkspacePath(workspacePath);
     // 永久目录授权和已读版本仅属于当前会话，不能通过工作区缓存泄漏给另一个会话。
-    const key = JSON.stringify([workspacePath, sessionId ?? "legacy"]);
+    const key = JSON.stringify([resolvedWorkspacePath, sessionId ?? "legacy"]);
     let engine = engines.get(key);
     if (!engine) {
-      engine = build(workspacePath);
+      engine = build(resolvedWorkspacePath);
       engines.set(key, engine);
     }
     return engine;

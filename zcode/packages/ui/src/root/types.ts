@@ -38,6 +38,14 @@ export interface RootProps {
   initialWorkspaceLoadingFallback?: ReactNode;
   /** Assistant code-comment 卡片灰度；默认关闭，关闭时保留原始 directive。 */
   assistantCodeCommentCardsEnabled?: boolean;
+  /** 移动端原生远程桌面模式（与远程桥接复用同一 <Root> 渲染） */
+  isRemoteDesktopMode?: boolean;
+  /** 远程桌面聚合的 workspace 列表，用于同步侧栏项目列表 */
+  remoteDesktopWorkspaces?: import("@/settings/mobileTargetController.js").MobileRemoteWorkspaceItem[];
+  /** 用户在侧栏点击切换到远程桌面的其他 workspace / task 时的回调 */
+  onRemoteDesktopSwitchWorkspace?: (workspaceKey: string, taskId?: string) => void;
+  /** 远程桌面顶部连接状态横幅 */
+  remoteDesktopStatusBanner?: ReactNode;
 }
 
 export interface WorkspaceSettingsLayerProps {

@@ -16,11 +16,37 @@ import { Emitter, Event, type Event as RpcEvent } from "@zcode/rpc";
 import type { FileWatchEvent } from "@zcode/shared";
 import * as vfs from "../compat/vfs.mjs";
 
-const POLL_INTERVAL_MS = 2_500;
+const POLL_INTERVAL_MS = 5_000;
+const SAF_POLL_INTERVAL_MS = 10_000;
 const DEBOUNCE_MS = 150;
 /** 递归监视的扫描上限；超限即降级为"保守刷新"（事件不带 changedPath）。 */
-const MAX_DIRS = 200;
-const MAX_ENTRIES = 5_000;
+const MAX_DIRS = 80;
+const MAX_ENTRIES = 1_500;
+const IGNORED_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".gradle",
+  "build",
+  "dist",
+  ".next",
+  "target",
+  ".venv",
+  "__pycache__",
+  ".cache",
+]);
+
+const RESUME_POLL_DELAY_MS = 1_500;
+const SLICE_YIELD_MS = 16;
+
+function yieldSlice(): Promise<void> {
+  // 使用真实 16ms 定时片让出主线程，给 Chromium 触摸输入与渲染留出完整帧窗口；
+  // 0ms MessageChannel 在 Android WebView 上会抢在输入合成之前连续执行，反而制造唤醒/首屏卡顿。
+  return new Promise((resolve) => {
+    const timer = globalThis.setTimeout(resolve, SLICE_YIELD_MS);
+    const unref = (timer as unknown as { unref?: () => void })?.unref;
+    if (typeof unref === "function") unref.call(timer);
+  });
+}
 
 type Signature = string;
 
@@ -32,7 +58,10 @@ interface Watcher {
   snapshot: Map<string, Signature>;
   pending: Set<string>;
   debounceTimer: ReturnType<typeof setTimeout> | null;
+  resumeTimer: ReturnType<typeof setTimeout> | null;
   timer: ReturnType<typeof setInterval> | null;
+  scanning: boolean;
+  disposed: boolean;
 }
 
 function isSafPath(path: string): boolean {
@@ -94,10 +123,99 @@ function scanDirectory(dir: string, into: Map<string, Signature>, state: { dirs:
   }
   if (!saf && recursive) {
     for (const name of names) {
+      if (IGNORED_DIRS.has(name)) continue;
       const path = childPath(dir, name);
       if (stats.get(path)?.kind === "dir") scanDirectory(path, into, state, recursive);
     }
   }
+}
+
+async function scanDirectoryAsync(
+  dir: string,
+  into: Map<string, Signature>,
+  state: { dirs: number; entries: number },
+  recursive: boolean,
+  isCancelled: () => boolean,
+): Promise<void> {
+  if (isCancelled() || state.dirs >= MAX_DIRS || state.entries >= MAX_ENTRIES) return;
+  state.dirs++;
+  let names: string[];
+  try {
+    names = vfs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  state.entries += names.length;
+  const saf = isSafPath(dir);
+  const paths = names.map((name) => childPath(dir, name));
+  let stats: Map<string, { kind: string; mtimeMs: number; size: number }> = new Map();
+  if (!saf && paths.length) {
+    try {
+      for (const item of vfs.statMany(paths)) {
+        if (item.ok && item.exists) {
+          stats.set(item.path, { kind: item.kind, mtimeMs: item.mtimeMs, size: item.size });
+        }
+      }
+    } catch {
+      stats = new Map();
+    }
+    if (!stats.size) {
+      let statCount = 0;
+      for (const path of paths) {
+        if (isCancelled()) return;
+        if (statCount > 0 && statCount % 16 === 0) {
+          await yieldSlice();
+          if (isCancelled()) return;
+        }
+        statCount++;
+        try {
+          const st = vfs.statSync(path);
+          stats.set(path, {
+            kind: st.isDirectory() ? "dir" : st.isSymbolicLink() ? "link" : "file",
+            mtimeMs: Number(st.mtimeMs ?? 0),
+            size: Number(st.size ?? 0),
+          });
+        } catch {
+          // ignore vanished entry
+        }
+      }
+    }
+  }
+  for (const name of names) {
+    const path = childPath(dir, name);
+    const info = stats.get(path);
+    into.set(path, info ? statSignature(info.kind, info.mtimeMs, info.size) : "unknown");
+  }
+  if (!saf && recursive) {
+    for (const name of names) {
+      if (isCancelled() || state.dirs >= MAX_DIRS || state.entries >= MAX_ENTRIES) return;
+      if (IGNORED_DIRS.has(name)) continue;
+      const path = childPath(dir, name);
+      if (stats.get(path)?.kind === "dir") {
+        // 每下钻一个子目录前主动让出主线程，避免首屏与侧栏点击被同步文件扫描卡死。
+        await yieldSlice();
+        await scanDirectoryAsync(path, into, state, recursive, isCancelled);
+      }
+    }
+  }
+}
+
+async function snapshotOfAsync(
+  path: string,
+  recursive: boolean,
+  isCancelled: () => boolean,
+): Promise<Map<string, Signature>> {
+  const out = new Map<string, Signature>();
+  const state = { dirs: 0, entries: 0 };
+  await scanDirectoryAsync(path, out, state, recursive, isCancelled);
+  if (isCancelled()) return out;
+  try {
+    const st = vfs.statSync(path);
+    out.set(path, statSignature("dir", Number(st.mtimeMs ?? 0), 0));
+  } catch {
+    out.set(path, "missing");
+  }
+  return out;
 }
 
 function snapshotOf(path: string, recursive: boolean): Map<string, Signature> {
@@ -124,7 +242,6 @@ function diffSnapshots(before: Map<string, Signature>, after: Map<string, Signat
 }
 
 export function createMobileFileWatcherService(options: { pollIntervalMs?: number; onDiagnostic?: (message: string) => void } = {}) {
-  const pollIntervalMs = options.pollIntervalMs ?? POLL_INTERVAL_MS;
   const say = options.onDiagnostic ?? (() => {});
   const watchers = new Map<string, Watcher>();
   let nextId = 0;
@@ -138,14 +255,7 @@ export function createMobileFileWatcherService(options: { pollIntervalMs?: numbe
     watcher.emitter.fire({ dirPath: watcher.path, ...(only ? { changedPath: only } : {}) });
   }
 
-  function poll(watcher: Watcher): void {
-    let next: Map<string, Signature>;
-    try {
-      next = snapshotOf(watcher.path, watcher.recursive);
-    } catch (error) {
-      say(`文件监视扫描失败（${watcher.path}）：${String((error as Error)?.message ?? error)}`);
-      return;
-    }
+  function applySnapshot(watcher: Watcher, next: Map<string, Signature>): void {
     const changed = diffSnapshots(watcher.snapshot, next);
     watcher.snapshot = next;
     if (!changed.length) return;
@@ -154,18 +264,60 @@ export function createMobileFileWatcherService(options: { pollIntervalMs?: numbe
     watcher.debounceTimer = setTimeout(() => flush(watcher), DEBOUNCE_MS);
   }
 
+  function pollSync(watcher: Watcher): void {
+    if (watcher.disposed) return;
+    let next: Map<string, Signature>;
+    try {
+      next = snapshotOf(watcher.path, watcher.recursive);
+    } catch (error) {
+      say(`文件监视扫描失败（${watcher.path}）：${String((error as Error)?.message ?? error)}`);
+      return;
+    }
+    applySnapshot(watcher, next);
+  }
+
+  async function pollAsync(watcher: Watcher): Promise<void> {
+    if (watcher.disposed || watcher.scanning) return;
+    watcher.scanning = true;
+    try {
+      const next = await snapshotOfAsync(watcher.path, watcher.recursive, () => watcher.disposed);
+      if (watcher.disposed) return;
+      applySnapshot(watcher, next);
+    } catch (error) {
+      say(`文件监视扫描失败（${watcher.path}）：${String((error as Error)?.message ?? error)}`);
+    } finally {
+      watcher.scanning = false;
+    }
+  }
+
   function start(watcher: Watcher): void {
     if (watcher.timer) clearInterval(watcher.timer);
-    watcher.timer = setInterval(() => poll(watcher), pollIntervalMs);
+    const interval =
+      options.pollIntervalMs ?? (isSafPath(watcher.path) ? SAF_POLL_INTERVAL_MS : POLL_INTERVAL_MS);
+    watcher.timer = setInterval(() => void pollAsync(watcher), interval);
   }
 
   function stop(watcher: Watcher): void {
     if (watcher.timer) clearInterval(watcher.timer);
     watcher.timer = null;
+    if (watcher.resumeTimer) clearTimeout(watcher.resumeTimer);
+    watcher.resumeTimer = null;
   }
 
-  // 页面不可见时停掉轮询：后台继续扫树只会耗电发热。回到前台补扫一次，
-// 后台期间的改动立刻可见（桌面端靠内核事件天然实时，这里只能补扫）。
+  function scheduleResumePoll(watcher: Watcher): void {
+    if (watcher.disposed) return;
+    if (watcher.resumeTimer) clearTimeout(watcher.resumeTimer);
+    // 唤醒首帧优先让 UI 渲染与侧栏交互响应，延后 1.5s 再补扫后台期间的文件变动。
+    watcher.resumeTimer = setTimeout(() => {
+      watcher.resumeTimer = null;
+      if (!watcher.disposed) void pollAsync(watcher);
+    }, RESUME_POLL_DELAY_MS);
+    const unref = (watcher.resumeTimer as unknown as { unref?: () => void })?.unref;
+    if (typeof unref === "function") unref.call(watcher.resumeTimer);
+  }
+
+  // 页面不可见时停掉轮询：后台继续扫树只会耗电发热。回到前台延后补扫一次，
+  // 后台期间的改动及时可见且不抢占唤醒首帧主线程。
   if (typeof document !== "undefined") {
     document.addEventListener?.("visibilitychange", () => {
       const hidden = document.visibilityState === "hidden";
@@ -173,7 +325,7 @@ export function createMobileFileWatcherService(options: { pollIntervalMs?: numbe
         if (hidden) stop(watcher);
         else {
           start(watcher);
-          poll(watcher);
+          scheduleResumePoll(watcher);
         }
       }
     });
@@ -188,15 +340,17 @@ export function createMobileFileWatcherService(options: { pollIntervalMs?: numbe
       const emitter = new Emitter<FileWatchEvent>();
       const watcher: Watcher = {
         id, path, recursive, emitter,
-        snapshot: new Map(), pending: new Set(), debounceTimer: null, timer: null,
+        snapshot: new Map(), pending: new Set(), debounceTimer: null, resumeTimer: null, timer: null,
+        scanning: false, disposed: false,
       };
       try {
         // 桌面 fs.watch 对不存在的路径/非目录会直接失败；这里必须同样报错，
         // 否则调用方会拿到一个永远不触发的 watcher id，界面静默不刷新。
         const st = vfs.statSync(path);
         if (!st.isDirectory()) throw new Error("不是目录");
-        watcher.snapshot = snapshotOf(path, recursive);
+        watcher.snapshot = await snapshotOfAsync(path, recursive, () => watcher.disposed);
       } catch (error) {
+        watcher.disposed = true;
         emitter.dispose();
         throw new Error(`无法监视目录 '${params.path}': ${String((error as Error)?.message ?? error)}`);
       }
@@ -209,16 +363,19 @@ export function createMobileFileWatcherService(options: { pollIntervalMs?: numbe
     async unwatch(params: { id: string }): Promise<void> {
       const watcher = watchers.get(params.id);
       if (!watcher) return;
+      watcher.disposed = true;
       if (watcher.timer) clearInterval(watcher.timer);
+      if (watcher.resumeTimer) clearTimeout(watcher.resumeTimer);
       if (watcher.debounceTimer) clearTimeout(watcher.debounceTimer);
       watcher.emitter.dispose();
       watchers.delete(params.id);
     },
 
     disposeAll(): void {
-      for (const id of [...watchers.keys()]) {
-        const watcher = watchers.get(id)!;
+      for (const watcher of watchers.values()) {
+        watcher.disposed = true;
         if (watcher.timer) clearInterval(watcher.timer);
+        if (watcher.resumeTimer) clearTimeout(watcher.resumeTimer);
         if (watcher.debounceTimer) clearTimeout(watcher.debounceTimer);
         watcher.emitter.dispose();
       }
@@ -232,17 +389,17 @@ export function createMobileFileWatcherService(options: { pollIntervalMs?: numbe
       return watcher.emitter.event;
     },
 
-    /** 页面回到前台时补一次扫描：后台期间的改动立即可见。 */
+    /** 页面回到前台时补一次扫描：后台期间的改动立即可见且不阻塞唤醒首帧。 */
     resume(): void {
       for (const watcher of watchers.values()) {
         if (!watcher.timer) start(watcher);
-        poll(watcher);
+        scheduleResumePoll(watcher);
       }
     },
 
     /** 供自检与测试直接触发一次扫描。 */
     tick(): void {
-      for (const watcher of watchers.values()) poll(watcher);
+      for (const watcher of watchers.values()) pollSync(watcher);
     },
   };
 }

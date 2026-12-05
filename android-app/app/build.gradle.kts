@@ -18,11 +18,13 @@ val sdkDir: String = localProperties.getProperty("sdk.dir")
 // 打包必须由发起方指定用户本次确认的版本，不沿用上一次构建。
 val suppliedAppVersion = providers.gradleProperty("appVersion").orNull
 val appVersion = suppliedAppVersion ?: "0.8.1"
-val versionParts = appVersion.split(".")
-if (versionParts.size != 3 || versionParts.any { !it.matches(Regex("0|[1-9][0-9]{0,2}")) }) {
-    throw GradleException("版本号必须是三段数字，例如 -PappVersion=0.8.1")
-}
-val computedVersionCode = versionParts[0].toInt() * 1_000_000 + versionParts[1].toInt() * 1_000 + versionParts[2].toInt()
+val versionMatch = Regex("^(0|[1-9][0-9]{0,2})\\.(0|[1-9][0-9]{0,2})\\.(0|[1-9][0-9]{0,2})(?:[_-][A-Za-z0-9][A-Za-z0-9._-]*)?$")
+    .matchEntire(appVersion)
+    ?: throw GradleException("版本号必须是三段数字（可选 _dev1 等后缀），例如 -PappVersion=0.8.1 或 1.0.0_dev1")
+val computedVersionCode =
+    versionMatch.groupValues[1].toInt() * 1_000_000 +
+        versionMatch.groupValues[2].toInt() * 1_000 +
+        versionMatch.groupValues[3].toInt()
 if (computedVersionCode <= 73) throw GradleException("Android versionCode 必须大于之前发布的 73")
 var releaseSigningConfigured = false
 
@@ -111,6 +113,11 @@ android {
     testOptions.unitTests.all {
         it.systemProperty("robolectric.dependency.repo.url", if (System.getenv("CI").equals("true", ignoreCase = true))
             "https://repo.maven.apache.org/maven2" else "https://maven.aliyun.com/repository/public")
+        if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true) &&
+            System.getProperty("os.arch").equals("aarch64", ignoreCase = true)
+        ) {
+            it.systemProperty("robolectric.conscryptMode", "OFF")
+        }
         it.testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
     }
 }
@@ -329,4 +336,6 @@ dependencies {
     // ActivityCompat（13+ 运行时权限）现在被**直接**使用。此前它们只作为 androidx.webkit 的
     // 传递依赖存在——webkit 一旦降版/移除，这三个类就没了，编译期才炸。显式声明钉住。
     implementation("androidx.core:core:1.13.0")
+    // 内置桌面远控二维码扫描（纯 Java 轻量解码核心，零 GMS/appcompat 传递依赖，国产无 Play 机型通用）。
+    implementation("com.google.zxing:core:3.5.3")
 }

@@ -108,8 +108,9 @@ import { buildOfficialConversationSystemSegments } from "./official-system-block
 import { OFFICIAL_LINUX_KERNEL } from "./quota-transport.js";
 import { parseDsmlCalls } from "./dsml.js";
 import { markJankPhase } from "./jank-witness.js";
+import { yieldToInput } from "./yield-to-input.js";
 import type { MobileSessionStore, PersistedSession, PersistedSessionState, PersistedTurnUsage } from "./session-store.js";
-import { localWorkspacePath } from "../compat/workspace-aliases.mjs";
+import { canonicalWorkspacePath, refreshWorkspaceAliases } from "../compat/workspace-aliases.mjs";
 import { createMobilePluginFace } from "./plugins-mobile.js";
 import { createMobileAttachments } from "./attachments.js";
 import {
@@ -403,36 +404,9 @@ function now(): number {
 /**
  * 让路输入的一个宏任务口（启动体验修复，用户报"刚启动能进设置但每个选项点不动"）。
  *
- * 机制：端侧 UI 与服务同处一个 JS 线程，启动窗口里订阅/列表/恢复这类复合 RPC 一条接一条
- * 地在主线程上跑；期间到达的点击/触摸要等这一整串跑完才被派发——界面已经渲染出来了，
- * 点哪里都没反应，直到串尾才"自己恢复"，恢复时长与启动耗时同源（装机实测与长任务风暴
- * 逐一对上）。在复合重活的入口排队一个 MessageChannel 宏任务，浏览器会先派发积压的
- * 输入事件再继续下一段——这是调度原语，不是定时器：不猜测任何时长，就绪由
- * "输入已派发"这个事实事件驱动。
+ * 实现拆至 `./yield-to-input.ts` 以避免轻量模块引入 `@zcode/rpc`，此处继续对外重导出。
  */
-const inputYieldChannel =
-  typeof MessageChannel !== "undefined" ? new MessageChannel() : null;
-const yieldWaiters: Array<() => void> = [];
-function drainYieldWaiter(): void {
-  const next = yieldWaiters.shift();
-  if (yieldWaiters.length === 0 && inputYieldChannel) {
-    inputYieldChannel.port1.onmessage = null;
-  }
-  next?.();
-}
-export function yieldToInput(): Promise<void> {
-  if (!inputYieldChannel) return Promise.resolve();
-  return new Promise((resolve) => {
-    yieldWaiters.push(resolve);
-    // 多个并发入口（如 syncer 的 Promise.all([subscribeSessionsIndexV4, subscribeWorkspaceConfigV4])
-    // 与 listTaskList）会同一拍挂入 yieldToInput：队列 FIFO 依次兑现，禁止覆盖 port.onmessage
-    // 否则先到调用方的 Promise 永久悬空，侧栏写入链直接断在第一跳。
-    if (!inputYieldChannel.port1.onmessage) {
-      inputYieldChannel.port1.onmessage = drainYieldWaiter;
-    }
-    inputYieldChannel.port2.postMessage(null);
-  });
-}
+export { yieldToInput };
 
 function draftControl(): SessionControl {
   return {
@@ -1559,14 +1533,8 @@ export function createMobileAgentService(options: MobileAgentServiceOptions = {}
 
   function assertSessionWorkspace(sessionId: string, actual: string, requested: string): void {
     // 无路径的查询协议按全局唯一 sessionId 查找；带路径的入口必须严格绑定原工作区。
-    const canonical = (value: string) => {
-      const parts: string[] = [];
-      for (const part of value.replace(/\\/g, "/").split("/")) {
-        if (!part || part === ".") continue;
-        if (part === "..") parts.pop(); else parts.push(part);
-      }
-      return ("/" + parts.join("/")).replace(/^\/(?:storage\/emulated\/0|storage\/self\/primary|ext)(?=\/|$)/, "/sdcard");
-    };
+    const canonical = (value: string) =>
+      canonicalWorkspacePath(value).replace(/^\/ext(?=\/|$)/, "/sdcard");
     if (requested && actual && canonical(actual) !== canonical(requested)) {
       throw new Error(`fault.session.workspaceMismatch: 会话 ${sessionId} 属于 ${actual}，不能从 ${requested} 访问`);
     }
@@ -1951,7 +1919,7 @@ export function createMobileAgentService(options: MobileAgentServiceOptions = {}
       // 三段形状：压缩指令作为 mobileNotes 拼进 dynamic 块尾部。
       const compactSegments = buildOfficialConversationSystemSegments({
         env: {
-          cwd: localWorkspacePath(session.workspacePath),
+          cwd: canonicalWorkspacePath(session.workspacePath),
           platform: "linux",
           shell: "/system/bin/sh",
           osVersion: OFFICIAL_LINUX_KERNEL,
@@ -2134,7 +2102,7 @@ export function createMobileAgentService(options: MobileAgentServiceOptions = {}
    * engine 参数是本轮解析出的引擎（可能为 null：core 加载失败、或组合根没接）。
    */
   function systemPrompt(workspacePath: string, engine: ToolEngine | null, mode: MobileExecutionMode = "build"): string {
-    workspacePath = localWorkspacePath(workspacePath);
+    workspacePath = canonicalWorkspacePath(workspacePath);
     const lines = [
       "You are ZCode, an interactive agent",
       "You are running on an Android mobile device. Reply in the language the user writes in.",
@@ -2771,9 +2739,13 @@ export function createMobileAgentService(options: MobileAgentServiceOptions = {}
       return;
     }
 
+    if (session.workspacePath.startsWith("/mnt/") || params.workspacePath.startsWith("/mnt/")) {
+      refreshWorkspaceAliases();
+    }
+    const effectiveWorkspacePath = canonicalWorkspacePath(session.workspacePath);
     // 引擎按 workspace 取（首轮加载 core bundle，之后命中缓存）；null = 这台没工具，
     // 下面整段与 0.4.2 的行为逐字一致：不发 tools 字段、prompt 保留"工具不可用"的实话。
-    const engine = options.toolEngine ? await options.toolEngine(session.workspacePath, session.sessionId, signal) : null;
+    const engine = options.toolEngine ? await options.toolEngine(effectiveWorkspacePath, session.sessionId, signal) : null;
 
     // ── 钩子（0.7.1，用户点名"钩子未接入，请接入"）──
     // 一轮装配一次：读工作区/用户配置 → 建快照与信任门禁 → 从 core bundle 拿桌面同款 runner。
@@ -2856,7 +2828,7 @@ export function createMobileAgentService(options: MobileAgentServiceOptions = {}
     try {
       const createRuntime = options.hookRuntimeFactory ?? createMobileHookRuntime;
       hookRuntime = await createRuntime({
-        workspacePath: params.workspacePath,
+        workspacePath: effectiveWorkspacePath,
         onLifecycleEvent: onHookLifecycleEvent,
         onDiagnostic: say,
       });
@@ -2868,7 +2840,7 @@ export function createMobileAgentService(options: MobileAgentServiceOptions = {}
     const hookInputBase = () => ({
       sessionId: session.sessionId,
       turnId: handles.turnId,
-      cwd: params.workspacePath,
+      cwd: effectiveWorkspacePath,
     });
 
     // 单轮输出预算（0.5.1）：4096 是 P0 临时值，长回答在那里被 finish_reason=length 拦腰截断
@@ -2889,7 +2861,7 @@ export function createMobileAgentService(options: MobileAgentServiceOptions = {}
     const hookNotes: string[] = [];
     if (options.memoryContext && engine) {
       try {
-        const memory = await options.memoryContext(localWorkspacePath(session.workspacePath));
+        const memory = await options.memoryContext(effectiveWorkspacePath);
         if (memory) {engine.grantRoot(memory.root);hookNotes.push(memory.content);}
       } catch (error) {say(`工作区记忆读取失败：${String((error as Error)?.message ?? error)}`);}
     }
@@ -2974,7 +2946,7 @@ export function createMobileAgentService(options: MobileAgentServiceOptions = {}
     if (options.capabilities && engine) {
       try {
         const promptRow = session.rows.find(row => row.rowId === handles.inputRowId);
-        capabilities = await discoverMobileCapabilities(options.capabilities, { workspacePath: session.workspacePath },
+        capabilities = await discoverMobileCapabilities(options.capabilities, { workspacePath: effectiveWorkspacePath },
           promptRow?.kind === "userInput" ? promptRow.text : "");
         for (const diagnostic of capabilities.diagnostics) say(`能力发现：${diagnostic.message}`);
       } catch (error) {
@@ -2984,7 +2956,7 @@ export function createMobileAgentService(options: MobileAgentServiceOptions = {}
     let history: ModelTurnMessage[];
     try {
       history = historyMessages(session);
-      const requestSystem = systemPrompt(params.workspacePath, engine, execMode) +
+      const requestSystem = systemPrompt(effectiveWorkspacePath, engine, execMode) +
         (capabilities ? capabilities.catalog : "") + hookNotes.join("\n");
       const toolSchemaText = JSON.stringify(engine ? (capabilities ? [...engine.tools, SKILL_TOOL, AGENT_TOOL] : engine.tools) : []);
       const requestReserve = estimateTextTokens(requestSystem) + estimateTextTokens(toolSchemaText) + 512;
@@ -3016,13 +2988,13 @@ export function createMobileAgentService(options: MobileAgentServiceOptions = {}
     // 段在前过网关校验，端侧功能语义在后。content 恒等于拼接文本（第三方网关与预算估算
     // 语义不变），systemSegments 只在官方域块化时被消费（model-stream buildRequest）。
     const mobileNotes = [
-      systemPrompt(params.workspacePath, engine, execMode),
+      systemPrompt(effectiveWorkspacePath, engine, execMode),
       ...(capabilities ? [capabilities.catalog] : []),
       ...hookNotes.map((note) => `Hook context: ${note}`),
     ].join("\n");
     const systemSegments = buildOfficialConversationSystemSegments({
       env: {
-        cwd: localWorkspacePath(params.workspacePath),
+        cwd: effectiveWorkspacePath,
         platform: "linux",
         shell: "/system/bin/sh",
         osVersion: OFFICIAL_LINUX_KERNEL,
@@ -3588,7 +3560,7 @@ export function createMobileAgentService(options: MobileAgentServiceOptions = {}
             outcome = await runMobileSubagent({
               rawArguments: call.arguments, agents: capabilities.agents, skills: capabilities.skills,
               ...(resumeRecord ? { resume: resumeRecord } : {}),
-              workspacePath: session.workspacePath, mode: executionModeOf(session), parentTarget: target, modelTargets: targets,
+              workspacePath: effectiveWorkspacePath, mode: executionModeOf(session), parentTarget: target, modelTargets: targets,
               availableTools: [...engine!.tools, SKILL_TOOL], signal,
               onStarted: info => {
                 childTurnId = newId("child-turn");
@@ -3599,7 +3571,9 @@ export function createMobileAgentService(options: MobileAgentServiceOptions = {}
                   // 进程重启后内存里没有这个子会话，从库里还原（它连同 transcript 一起落过盘）。
                   const existing = sessions.get(info.id) ?? restoreSession(info.id, session.workspacePath);
                   if (!existing) throw new Error("要续接的子代理会话已不在本次运行中。");
-                  if (existing.workspacePath !== session.workspacePath) {
+                  try {
+                    assertSessionWorkspace(info.id, existing.workspacePath, session.workspacePath);
+                  } catch {
                     throw new Error("要续接的子代理属于另一个工作区，不能在这里继续。");
                   }
                   childSession = existing;
@@ -5181,9 +5155,10 @@ export function createMobileAgentService(options: MobileAgentServiceOptions = {}
      * resyncConversationV4 报 fault.subscription.notOwned，而桌面上那条订阅 id 仍然有效。
      */
     async disposeWorkspace(params: { workspacePath: string }): Promise<void> {
-      options.releaseWorkspaceTools?.(params.workspacePath);
+      const targetPath = canonicalWorkspacePath(params.workspacePath);
+      options.releaseWorkspaceTools?.(targetPath);
       for (const session of sessions.values()) {
-        if (session.workspacePath === params.workspacePath) {
+        if (canonicalWorkspacePath(session.workspacePath) === targetPath) {
           session.run?.abort.abort();
           // 0.7.4：压缩流同样要随 workspace 收场（marker 在 runCompact 的 catch 里如实收 cancelled）。
           session.compactRun?.abort.abort();

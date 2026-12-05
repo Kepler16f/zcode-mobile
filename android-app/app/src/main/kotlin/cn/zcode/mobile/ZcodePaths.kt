@@ -1,6 +1,8 @@
 package cn.zcode.mobile
 
 import android.content.Context
+import android.os.Build
+import android.os.Environment
 import java.io.File
 
 /**
@@ -19,6 +21,40 @@ object ZcodePaths {
     fun workspaceRoot(context: Context): File = File(zcodeDir(context), "workspace").apply { mkdirs() }
 
     fun databasesRoot(context: Context): File = File(zcodeDir(context), "databases").apply { mkdirs() }
+
+    private fun mapUnderRoot(virtualRoot: String, base: File, file: File): String? {
+        fun norm(p: String): String = p.replace('\\', '/').trimEnd('/').ifEmpty { "/" }
+        val fileAbs = norm(file.absolutePath)
+        val baseAbs = norm(base.absolutePath)
+        val fileCanon = runCatching { norm(file.canonicalPath) }.getOrNull()
+        val baseCanon = runCatching { norm(base.canonicalPath) }.getOrNull()
+        val match = when {
+            fileAbs == baseAbs -> ""
+            fileAbs.startsWith("$baseAbs/") -> fileAbs.removePrefix("$baseAbs/")
+            baseCanon != null && fileCanon == baseCanon -> ""
+            baseCanon != null && fileCanon != null && fileCanon.startsWith("$baseCanon/") ->
+                fileCanon.removePrefix("$baseCanon/")
+            else -> return null
+        }
+        val cleanRoot = virtualRoot.trimEnd('/')
+        return if (match.isEmpty()) virtualRoot else "$cleanRoot/$match"
+    }
+
+    /**
+     * 将物理 File 映射回与 FsBridge.virtual() 一致的虚拟/外部工作区拼写：
+     *  - 应用私有工作区下路径 → `/work/...`（或 `/`）
+     *  - 主外部存储（`/storage/emulated/0/...`）→ `/sdcard/...`
+     * 这样 ExecBridge 返回的 resolvedCwd 与 core/文件工具的 workspaceRoot 同一口径，不会误触发 cwd reset。
+     */
+    fun virtualizeResolvedPath(context: Context, file: File): String {
+        mapUnderRoot("/", workspaceRoot(context), file)?.let { return it }
+
+        val granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
+        if (granted) {
+            mapUnderRoot("/sdcard", Environment.getExternalStorageDirectory(), file)?.let { return it }
+        }
+        return file.absolutePath
+    }
 
     /**
      * 0.7.9：共享存储的真实拼写（工作区根 / cwd）判定，FsBridge 与 ExecBridge 共用一条规则。

@@ -1,5 +1,5 @@
 version: 1
-description: "Android WebView <-> JS 原生桥单一事实来源契约（14 个主 WebView 全局桥 + 2 个内置浏览器子页垫片 + 5 个原生回调事件）"
+description: "Android WebView <-> JS 原生桥单一事实来源契约（15 个主 WebView 全局桥 + 2 个内置浏览器子页垫片 + 7 个原生回调事件）"
 
 bridges:
   zcodeSqlite:
@@ -515,6 +515,61 @@ bridges:
         returns: "String (JSON { ok })"
         errors: "服务启停异常返回 { ok: false }"
 
+  zcodeRemoteControl:
+    kotlinClass: RemoteControlBridge
+    kotlinFile: android-app/app/src/main/kotlin/cn/zcode/mobile/RemoteControlBridge.kt
+    purpose: "官方桌面远控隔离容器（https://zcode.z.ai/remote/...）、内置轻量二维码扫描与原生中转 WebSocket 通道（带官方 Origin 头）"
+    consumers:
+      - zcode/packages/ui/src/settings/mobileAppBridge.ts
+      - zcode/packages/ui/src/settings/mobileRemoteControlFlow.ts
+      - mobile-runtime/ui/native-relay-websocket.ts
+    methods:
+      open:
+        arity: 1
+        args: "request: String (JSON { url, script?, title?, dark? })"
+        returns: "String (JSON { ok, error? })"
+        errors: "非官方远控 URL 返回 { ok: false, error }"
+      scanQr:
+        arity: 1
+        args: "requestId: String"
+        returns: "String (JSON { started, error? }，结果经 __zcodeRemoteQrScanned 推送)"
+        errors: "已有扫描进行中或拉起失败返回 started=false"
+      cancelScanQr:
+        arity: 1
+        args: "requestId: String"
+        returns: "Unit"
+        errors: "无"
+      close:
+        arity: 0
+        args: ""
+        returns: "String (JSON { ok })"
+        errors: "无"
+      isOpen:
+        arity: 0
+        args: ""
+        returns: "Boolean"
+        errors: "无"
+      clearSessionData:
+        arity: 0
+        args: ""
+        returns: "String (JSON { ok })"
+        errors: "无"
+      wsConnect:
+        arity: 2
+        args: "socketId: String, url: String (仅 wss://zcode.z.ai/api/v1/remote/ws2 或 /ws)"
+        returns: "String (JSON { ok, error? }，事件经 __zcodeRemoteWsEvent 推送)"
+        errors: "非官方中转 WS 地址返回 { ok: false, error }"
+      wsSend:
+        arity: 2
+        args: "socketId: String, text: String"
+        returns: "String (JSON { ok, error? })"
+        errors: "会话不存在或已关闭返回 { ok: false, error }"
+      wsClose:
+        arity: 3
+        args: "socketId: String, code: Int, reason: String"
+        returns: "String (JSON { ok })"
+        errors: "无"
+
 innerShims:
   zcodeBridge:
     kotlinClass: ClaimShim
@@ -575,3 +630,11 @@ callbacks:
     emitter: MainActivity.kt
     consumer: mobile-runtime/ui/web-mobile-shell.ts
     signature: "() => boolean"
+  __zcodeRemoteQrScanned:
+    emitter: RemoteControlBridge.kt
+    consumer: zcode/packages/ui/src/settings/mobileRemoteControlFlow.ts
+    signature: "(payloadJson: string) => void"
+  __zcodeRemoteWsEvent:
+    emitter: RemoteControlBridge.kt
+    consumer: mobile-runtime/ui/native-relay-websocket.ts
+    signature: "(payloadJson: string) => void"

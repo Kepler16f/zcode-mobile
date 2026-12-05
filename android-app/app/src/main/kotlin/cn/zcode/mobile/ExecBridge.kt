@@ -203,7 +203,7 @@ class ExecBridge(private val context: Context) {
             .put("stdoutBytes", stdout.bytes)
             .put("stderrBytes", stderr.bytes)
             .put("truncated", stdout.truncated || stderr.truncated)
-            .put("resolvedCwd", cwd?.absolutePath ?: context.cacheDir.absolutePath)
+            .put("resolvedCwd", cwd?.let { ZcodePaths.virtualizeResolvedPath(context, it) } ?: context.cacheDir.absolutePath)
             .put("durationMs", System.currentTimeMillis() - started)
             .toString()
     }

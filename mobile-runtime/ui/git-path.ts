@@ -12,7 +12,15 @@ function normalize(path: string): string {
     if (part === "..") parts.pop();
     else parts.push(part);
   }
-  return `${drive}/${parts.join("/")}`;
+  const normalized = `${drive}/${parts.join("/")}`;
+  if (!drive) {
+    for (const prefix of ["/storage/emulated/0", "/storage/self/primary"]) {
+      if (normalized === prefix || normalized.startsWith(`${prefix}/`)) {
+        return `/sdcard${normalized.slice(prefix.length)}`;
+      }
+    }
+  }
+  return normalized;
 }
 
 function inRoot(root: string, candidate: string): boolean {
@@ -70,7 +78,7 @@ export function scopedGitFs(fs: any, dir: string): any {
     return absolute;
   };
   const output: Record<string | symbol, any> = {};
-  for (const name of ["readFile", "writeFile", "unlink", "readdir", "mkdir", "rmdir", "stat", "lstat", "readlink", "realpath", "rename", "chmod"]) {
+  for (const name of ["readFile", "writeFile", "unlink", "rm", "readdir", "mkdir", "rmdir", "stat", "lstat", "readlink", "realpath", "rename", "chmod"]) {
     if (typeof source[name] !== "function") continue;
     output[name] = async (path: unknown, ...args: unknown[]) => {
       const safe = await check(path, !["lstat", "readlink", "unlink", "rename"].includes(name));

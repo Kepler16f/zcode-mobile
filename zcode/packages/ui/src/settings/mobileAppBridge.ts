@@ -41,14 +41,23 @@ export type DeviceBridge = {
   deviceInfo?(): string;
 };
 
-/**
- * 端侧原生桥：外壳 UI 状态（window.zcodeUi，UIChromeBridge）。
- * 0.12.5 只暴露"诊断入口"贴角小牌的读写——设置页开关调这两条，
- * Activity 侧读同一份 prefs 恢复可见性。
- */
+/** 端侧原生桥：外壳 UI 状态（window.zcodeUi，UIChromeBridge）。 */
 export type UiChromeBridge = {
   setSelfcheckEntry?(visible: boolean): void;
   isSelfcheckEntryEnabled?(): boolean;
+};
+
+/** 端侧原生桥：远程控制桌面隔离容器与内置扫码（window.zcodeRemoteControl，RemoteControlBridge）。 */
+export type RemoteControlBridge = {
+  open?(request: string): string;
+  scanQr?(requestId: string): string;
+  cancelScanQr?(requestId: string): void;
+  close?(): string;
+  isOpen?(): boolean;
+  clearSessionData?(): string;
+  wsConnect?(socketId: string, url: string): string;
+  wsSend?(socketId: string, text: string): string;
+  wsClose?(socketId: string, code: number, reason: string): string;
 };
 
 /** checkForUpdate 的回包。 */
@@ -150,6 +159,12 @@ export function getDeviceBridge(): DeviceBridge | undefined {
 export function getUiChromeBridge(): UiChromeBridge | undefined {
   const bridge = (hostGlobal() as { zcodeUi?: UiChromeBridge }).zcodeUi;
   return bridge && typeof bridge.setSelfcheckEntry === "function" ? bridge : undefined;
+}
+
+/** 远程控制桌面桥（桌面/普通 Web 宿主无此桥 → undefined，入口自动不渲染）。 */
+export function getRemoteControlBridge(): RemoteControlBridge | undefined {
+  const bridge = (hostGlobal() as { zcodeRemoteControl?: RemoteControlBridge }).zcodeRemoteControl;
+  return bridge && typeof bridge.open === "function" ? bridge : undefined;
 }
 
 /**

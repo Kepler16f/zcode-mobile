@@ -49,6 +49,9 @@ interface GitModule {
   commit(a: { fs: unknown; dir: string; message: string; author: { name: string; email: string } }): Promise<string>;
   log(a: { fs: unknown; dir: string; depth?: number }): Promise<LogEntry[]>;
   listBranches(a: { fs: unknown; dir: string; remote?: string }): Promise<string[]>;
+  listFiles?(a: { fs: unknown; dir: string; ref?: string }): Promise<string[]>;
+  resetIndex?(a: { fs: unknown; dir: string; filepath: string; ref?: string }): Promise<void>;
+  checkout?(a: { fs: unknown; dir: string; ref?: string; remote?: string; force?: boolean; noCheckout?: boolean; noUpdateHead?: boolean }): Promise<void>;
   currentBranch(a: { fs: unknown; dir: string; fullname?: boolean }): Promise<string | null>;
   branch(a: { fs: unknown; dir: string; ref: string; checkout?: boolean }): Promise<void>;
   push(a: {
@@ -59,7 +62,7 @@ interface GitModule {
     fs: unknown; http: unknown; dir: string; remote?: string; ref?: string; url?: string; fastForward?: boolean;
     onAuth?: (url: string) => GitAuth | undefined;
     author: { name: string; email: string };
-  }): Promise<{ fetchHead?: string; newHead?: string }>;
+  }): Promise<{ fetchHead?: string; newHead?: string } | void | undefined>;
   fetch(a: {
     fs: unknown; http: unknown; dir: string; remote?: string; url?: string; depth?: number;
     onAuth?: (url: string) => GitAuth | undefined;
@@ -430,7 +433,7 @@ export function makeGitTool(workspacePath: string, fs: unknown, stage?: GitStage
       const rawAction = typeof input.action === "string" ? input.action : "";
       const action = normalizeGitAction(rawAction);
       if (!isGitActionName(action)) throw new Error(unknownActionError(rawAction, action));
-      if (stage && stage.transactionSafe !== true) throw new Error("SAF 工作区镜像尚不能保证完整性和并发安全，Git 暂不可用；请使用本地文件夹。");
+      if (stage && stage.transactionSafe !== true) throw new Error("SAF 工作区镜像尚不能保证完整性和并发安全，Git 暂不可用；请在系统设置授予「所有文件访问」权限后使用本地文件夹。");
       if (action === "add") addPaths(workspacePath, input);
       if (action === "clone" && typeof input.dir === "string" && input.dir.trim() && ![".", "./"].includes(input.dir.trim())) cloneSubdirectory(workspacePath, input.dir.trim());
       const core = await loadGit();
@@ -482,6 +485,42 @@ interface GitActionCtx {
   dir: string;
   input: Record<string, unknown>;
   signal?: AbortSignal;
+}
+
+/** 附着已有目录或修复缺失索引时，按提交树填充 `.git/index` 但绝不改动工作区现有文件。 */
+async function syncIndexToCommit(core: GitModule, fs: unknown, dir: string, ref: string): Promise<void> {
+  if (typeof core.listFiles !== "function" || typeof core.resetIndex !== "function") return;
+  const files = await core.listFiles({ fs, dir, ref }).catch(() => [] as string[]);
+  for (const filepath of files) {
+    await core.resetIndex({ fs, dir, ref, filepath });
+  }
+}
+
+async function needsIndexRepair(core: GitModule, fs: unknown, dir: string, headOid: string): Promise<boolean> {
+  const api = (fs as { promises?: { stat(path: string): Promise<unknown> } })?.promises;
+  if (!api || typeof api.stat !== "function") return false;
+  let indexMissing = false;
+  try {
+    await api.stat(`${dir}/.git/index`);
+  } catch (error) {
+    if ((error as { code?: string })?.code === "ENOENT") indexMissing = true;
+    else throw error;
+  }
+  if (indexMissing) return true;
+  // 若旧版手动对齐把 .git/index 写成 0 条目，而 HEAD 树有跟踪文件，同样需要重建索引避免 pull 误冲突。
+  if (typeof core.listFiles !== "function") return false;
+  const [indexFiles, headFiles] = await Promise.all([
+    core.listFiles({ fs, dir }).catch(() => [] as string[]),
+    core.listFiles({ fs, dir, ref: headOid }).catch(() => [] as string[]),
+  ]);
+  return headFiles.length > 0 && indexFiles.length === 0;
+}
+
+function pickRemoteBranch(branches: string[], headRef?: string): string {
+  if (headRef && branches.includes(headRef)) return headRef;
+  if (branches.includes("main")) return "main";
+  if (branches.includes("master")) return "master";
+  return branches[0] ?? "";
 }
 
 /** 附着只针对未建仓库的目录；不能静默覆盖已有 origin 或 HEAD。 */
@@ -578,6 +617,8 @@ const gitActionHandlers: Record<GitActionName, (ctx: GitActionCtx) => Promise<st
     // 会把远端文件盖下来，模型不敢用才去搬 .git，搬的过程中 refs 布局一乱就全崩。
     if (!subdir || subdir === "." || subdir === "./") {
       await assertNoRepository(fs, dir);
+      const existingEntries = (await ((fs as { promises?: { readdir?: (path: string) => Promise<string[]> } }).promises?.readdir?.(dir).catch(() => []) ?? []));
+      const wasEmptyDir = existingEntries.filter((name) => name !== "." && name !== ".." && name !== ".git").length === 0;
       await core.init({ fs, dir });
       await core.addRemote({ fs, dir, remote: "origin", url });
       const info = await core
@@ -587,20 +628,22 @@ const gitActionHandlers: Record<GitActionName, (ctx: GitActionCtx) => Promise<st
       const fetched = await core.fetch({ fs, http, dir, remote: "origin", depth: 50, onAuth });
       // fetch 只建立 refs/remotes/origin/*，不自动建立 refs/heads/*。
       const branches = (await core.listBranches({ fs, dir, remote: "origin" })).filter((branch) => branch !== "HEAD");
-      const target = headRef && branches.includes(headRef)
-        ? headRef
-        : branches.includes("main")
-          ? "main"
-          : branches.includes("master")
-            ? "master"
-            : branches[0] ?? "";
+      const target = pickRemoteBranch(branches, headRef);
       if (target) {
         const sha = await core.resolveRef({ fs, dir, ref: `refs/remotes/origin/${target}` });
         await core.writeRef({ fs, dir, ref: `refs/heads/${target}`, value: sha });
         await core.writeRef({ fs, dir, ref: "HEAD", value: `refs/heads/${target}`, symbolic: true, force: true });
         await core.setConfig({ fs, dir, path: `branch.${target}.remote`, value: "origin" });
         await core.setConfig({ fs, dir, path: `branch.${target}.merge`, value: `refs/heads/${target}` });
-      return `已把 ${redactRemoteUrl(url)} 的历史挂到 ${dir}（分支 ${target} @ ${String(sha ?? "?").slice(0, 10)}，未改动现有文件；用 status 看差异）。`;
+        if (wasEmptyDir && typeof core.checkout === "function") {
+          // 空目录 clone 到工作区根：真实检出文件与 `.git/index`，不再只留一个空目录。
+          await core.checkout({ fs, dir, ref: target, remote: "origin", force: false });
+          return `已克隆 ${redactRemoteUrl(url)} → ${dir}（分支 ${target} @ ${String(sha ?? "?").slice(0, 10)}，已检出工作区文件）。`;
+        }
+        // 非空目录附着历史：保留用户现有工作树文件，同时按提交树填充 `.git/index`，
+        // 避免所有文件被标成「暂存删除 + 未跟踪」并让后续 pull 因索引为空而冲突失败。
+        await syncIndexToCommit(core, fs, dir, sha);
+        return `已把 ${redactRemoteUrl(url)} 的历史挂到 ${dir}（分支 ${target} @ ${String(sha ?? "?").slice(0, 10)}，未改动现有文件；用 status 看差异）。`;
       }
       return `已连接 ${redactRemoteUrl(url)} 并 fetch，但远端没有可对齐的分支${fetched.fetchHead ? `（HEAD ${fetched.fetchHead.slice(0, 10)}）` : "（远端可能是空仓库）"}。`;
     }
@@ -690,18 +733,59 @@ const gitActionHandlers: Record<GitActionName, (ctx: GitActionCtx) => Promise<st
     const remoteName = typeof input.remote === "string" && input.remote.trim() ? input.remote.trim() : "origin";
     const { url, onAuth } = await networkRemote(core, fs, dir, remoteName, input);
     const branch = (await core.currentBranch({ fs, dir, fullname: false })) as string | null;
+    const requestedRef = typeof input.ref === "string" && input.ref.trim() ? input.ref.trim() : undefined;
+    const prevHead =
+      typeof core.resolveRef === "function"
+        ? await core.resolveRef({ fs, dir, ref: "HEAD" }).catch(() => null)
+        : null;
+    if (!prevHead && typeof core.resolveRef === "function") {
+      // 未出生分支（例如 init + remote 后直接 pull）：先真正 fetch 再建本地分支并安全检出。
+      const info = url && typeof core.getRemoteInfo === "function"
+        ? await core.getRemoteInfo({ http, url, onAuth }).catch(() => ({ HEAD: undefined, refs: undefined }))
+        : { HEAD: undefined, refs: undefined };
+      const headRef = typeof info.HEAD === "string" ? /^(?:ref:\s*)?refs\/heads\/(.+)$/.exec(info.HEAD)?.[1] : undefined;
+      await core.fetch({ fs, http, dir, remote: remoteName, ...(url ? { url } : {}), onAuth });
+      const remoteBranches = (await core.listBranches({ fs, dir, remote: remoteName }).catch(() => [] as string[])).filter((b) => b !== "HEAD");
+      const target = requestedRef && remoteBranches.includes(requestedRef)
+        ? requestedRef
+        : (headRef && remoteBranches.includes(headRef)) || (branch && remoteBranches.includes(branch))
+          ? (headRef && remoteBranches.includes(headRef) ? headRef : branch!)
+          : pickRemoteBranch(remoteBranches);
+      if (!target) throw new Error(`远端 ${remoteName} 没有可拉取的分支`);
+      const sha = await core.resolveRef({ fs, dir, ref: `refs/remotes/${remoteName}/${target}` });
+      await core.writeRef({ fs, dir, ref: `refs/heads/${target}`, value: sha });
+      await core.writeRef({ fs, dir, ref: "HEAD", value: `refs/heads/${target}`, symbolic: true, force: true });
+      await core.setConfig({ fs, dir, path: `branch.${target}.remote`, value: remoteName });
+      await core.setConfig({ fs, dir, path: `branch.${target}.merge`, value: `refs/heads/${target}` });
+      if (typeof core.checkout === "function") {
+        await core.checkout({ fs, dir, ref: target, remote: remoteName, force: false });
+      }
+      return `已拉取 ${remoteName}（${target}），更新到 ${String(sha).slice(0, 10)}。`;
+    }
+    if (prevHead && (await needsIndexRepair(core, fs, dir, prevHead))) {
+      // 兼容历史上「仅对齐 refs 未写 `.git/index`」的仓库：先 fetch 确保对象齐备再对齐索引，最后 fast-forward pull。
+      await core.fetch({ fs, http, dir, remote: remoteName, ...(url ? { url } : {}), onAuth });
+      await syncIndexToCommit(core, fs, dir, prevHead);
+    }
+    const targetRef = requestedRef ?? branch ?? undefined;
     const pullResult = (await core.pull({
       fs,
       http,
       dir,
       remote: remoteName,
       ...(url ? { url } : {}),
-      ...(branch ? { ref: input.ref && typeof input.ref === "string" && input.ref.trim() ? input.ref.trim() : branch } : {}),
+      ...(targetRef ? { ref: targetRef } : {}),
       fastForward: true, // 只快进：分叉时如实报错让模型决断，不静默造合并提交
       onAuth,
       author: DEFAULT_AUTHOR,
-    })) as { fetchHead?: string; newHead?: string };
-    return `已拉取 ${remoteName}（${branch ?? "?"}）${pullResult.newHead ? `，更新到 ${String(pullResult.newHead).slice(0, 10)}` : "，已是最新"}。`;
+    })) as { fetchHead?: string; newHead?: string } | undefined;
+    const afterHead =
+      typeof core.resolveRef === "function"
+        ? await core.resolveRef({ fs, dir, ref: "HEAD" }).catch(() => null)
+        : null;
+    const updatedHead =
+      pullResult?.newHead ?? (afterHead && afterHead !== prevHead ? afterHead : undefined);
+    return `已拉取 ${remoteName}（${targetRef ?? branch ?? "?"}）${updatedHead ? `，更新到 ${String(updatedHead).slice(0, 10)}` : "，已是最新"}。`;
   },
   fetch: async ({ core, fs, dir, input, signal }) => {
     const http = await loadGitHttp(signal);

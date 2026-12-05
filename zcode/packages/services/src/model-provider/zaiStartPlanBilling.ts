@@ -1,6 +1,7 @@
 import type { ApiClient } from "@zcode/shared";
 import {
   buildRuntimeZCodeEndpointUrls,
+  OFFICIAL_GLM_MODEL_IDS,
   normalizeOfficialGlmModelId,
   ZCODE_VERSION,
 } from "@zcode/shared";
@@ -142,9 +143,15 @@ export function resolveZaiStartPlanBalanceModelIds(payload: ZaiStartPlanBalanceE
           : "";
       })
       .filter(Boolean);
-    const candidates = fromCapabilities.length > 0 ? fromCapabilities : [balance.show_name ?? ""];
+    // 展示名可能是「试用余额」或「GLM 5.4 体验额度」。只从展示名提取已知模型，
+    // 避免营销名覆盖有效的内置模型列表；明确下发的 capability 仍支持新模型。
+    const label = balance.show_name?.trim().match(/^glm[\s-]*\d+(?:\.\d+)?(?:-[a-z\d]+)*(?:\[1m\])?(?=$|[\s(（:：])/i)?.[0];
+    const labelModel = label ? normalizeStartPlanModelId(label.replace(/^glm[\s-]*/i, "GLM-")) : "";
+    const candidates = fromCapabilities.length > 0
+      ? fromCapabilities
+      : OFFICIAL_GLM_MODEL_IDS.includes(labelModel) ? [labelModel] : [];
     for (const candidate of candidates) {
-      const modelId = normalizeOfficialGlmModelId(candidate.trim());
+      const modelId = normalizeStartPlanModelId(candidate);
       const key = modelId.toLowerCase();
       if (!modelId || seen.has(key)) {
         continue;
@@ -155,6 +162,12 @@ export function resolveZaiStartPlanBalanceModelIds(payload: ZaiStartPlanBalanceE
   }
 
   return modelIds;
+}
+
+function normalizeStartPlanModelId(modelId: string): string {
+  const withoutContextSuffix = modelId.replace(/\[1m\]$/i, "");
+  const canonical = normalizeOfficialGlmModelId(withoutContextSuffix);
+  return OFFICIAL_GLM_MODEL_IDS.includes(canonical) ? canonical : modelId;
 }
 
 function toUnixSeconds(value: number | string | null | undefined): number | null {

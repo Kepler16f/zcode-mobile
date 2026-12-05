@@ -5,10 +5,23 @@ import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const versionPattern = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/;
-const versionParts = value => {
-  if (!versionPattern.test(value)) throw new Error("版本号必须是三段数字，例如 0.8.1");
-  return value.split(".").map(Number);
+const versionPattern = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})(?:([_-][A-Za-z0-9][A-Za-z0-9._-]*))?$/;
+const parseVersion = value => {
+  const m = versionPattern.exec(value);
+  if (!m) throw new Error("版本号必须是三段数字（可选 _dev1 等后缀），例如 0.8.1 或 1.0.0_dev1");
+  return {
+    nums: [Number(m[1]), Number(m[2]), Number(m[3])],
+    suffix: m[4] ?? "",
+  };
+};
+const isOlderVersion = (candidate, current) => {
+  for (let i = 0; i < 3; i++) {
+    if (candidate.nums[i] !== current.nums[i]) return candidate.nums[i] < current.nums[i];
+  }
+  if (!candidate.suffix && !current.suffix) return false;
+  if (candidate.suffix && !current.suffix) return true;
+  if (!candidate.suffix && current.suffix) return false;
+  return candidate.suffix.localeCompare(current.suffix, undefined, { numeric: true, sensitivity: "base" }) < 0;
 };
 export function downloadDirectory() {
   if (process.platform !== "win32") throw new Error("自动交付到下载目录目前仅支持 Windows");
@@ -20,7 +33,7 @@ export function downloadDirectory() {
 }
 function digest(file) { return createHash("sha256").update(readFileSync(file)).digest("hex"); }
 export function publishApk({ apk, version, downloadDir }) {
-  const current = versionParts(version);
+  const current = parseVersion(version);
   const source = path.resolve(apk);
   if (!statSync(source).isFile() || statSync(source).size === 0) throw new Error("构建 APK 不存在或为空");
   const directory = path.resolve(downloadDir ?? downloadDirectory());
@@ -38,11 +51,10 @@ export function publishApk({ apk, version, downloadDir }) {
   }
   const removed = [];
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
-    const match = /^aZCode-((?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2}))\.apk$/i.exec(entry.name);
+    const match = /^aZCode-((?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})(?:[_-][A-Za-z0-9][A-Za-z0-9._-]*)?)\.apk$/i.exec(entry.name);
     if (!entry.isFile() || !match || entry.name === path.basename(target)) continue;
-    const candidate = versionParts(match[1]);
-    const older = candidate.some((part, i) => part < current[i] && candidate.slice(0, i).every((v, j) => v === current[j]));
-    if (!older) continue;
+    const candidate = parseVersion(match[1]);
+    if (!isOlderVersion(candidate, current)) continue;
     rmSync(path.join(directory, entry.name));
     removed.push(entry.name);
   }

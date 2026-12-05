@@ -28,6 +28,7 @@ import { shouldHideGroupedTaskContent, useGroupedTaskView } from "@/hooks/useGro
 import type { WorkspaceTabState } from "@/store/tabStore.js";
 import { buildTaskWorkspaceKey } from "@/lib/taskQueryCache.js";
 import { getPathLeaf } from "@/lib/path.js";
+import { resolveWorkspacePurpose } from "@/lib/workspacePurpose.js";
 import { resolveTaskFileTreeTargetFromTabs } from "@/lib/taskFileTreeTarget.js";
 import { toast } from "@/components/ui/toast.js";
 import { useBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
@@ -861,7 +862,12 @@ export function WorkspaceGroupedTasksSection({
       const tab = workspaceTabByKey.get(
         buildTaskWorkspaceKey(task.workspacePath, task.workspaceIdentity),
       );
-      if (tab?.workspacePurpose === "conversation") {
+      if (
+        resolveWorkspacePurpose({
+          workspacePath: tab?.workspacePath ?? task.workspacePath,
+          workspacePurpose: tab?.workspacePurpose ?? task.workspacePurpose,
+        }) === "conversation"
+      ) {
         return intl.formatMessage({
           id: "workspaceSidebar.conversationsSection",
         });
@@ -874,7 +880,12 @@ export function WorkspaceGroupedTasksSection({
     const tab = workspaceTabByKey.get(
       buildTaskWorkspaceKey(activeWorkspacePath, activeWorkspaceIdentity),
     );
-    if (tab?.workspacePurpose === "conversation") {
+    if (
+      resolveWorkspacePurpose({
+        workspacePath: tab?.workspacePath ?? activeWorkspacePath,
+        workspacePurpose: tab?.workspacePurpose,
+      }) === "conversation"
+    ) {
       return intl.formatMessage({
         id: "workspaceSidebar.conversationsSection",
       });

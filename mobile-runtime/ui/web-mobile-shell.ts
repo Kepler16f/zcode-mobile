@@ -1,33 +1,11 @@
-// 竖屏（窄窗口）的侧栏适配（0.3.8，装机反馈"这个 ui 界面不适配竖屏，侧边栏也不能切换收起展开"）。
-//
-// 上游的侧栏是**桌面形态**：264px 常驻在 flex 布局第一列（宽度是 React 写在 shell 上的
-// `--workspace-sidebar-panel-width`），切换按钮只给带窗口标题区的桌面壳渲染
-// （DesktopTopOverlay 的 usesCustomCaptionArea / isMacDesktop 两个分支）。手机竖屏上 264 + 对话列
-// 放不进 393px，而收起/展开入口整个不存在——这不是"样式没写好"，是上游没做移动形态。
-// 按移植规矩（§5.1：其余全部落在 mobile-runtime/），这里用 DOM 垫片把侧栏变成覆盖层抽屉：
-//
-//   - 只在 `documentElement.zcode-narrow`（本模块自己的 matchMedia 旗子，< 640px）为真时生效；
-//     宽屏一离开就把接管的行内样式全部擦掉，零残留。
-//   - `#sidebar` 变 fixed 抽屉（宽屏布局里它本就不占位）：translateX 收 / 0 出，带遮罩从左边滑入。
-//   - 展开/收起**不另造按钮**：点的是上游那个 `[data-testid="web-sidebar-toggle"]`
-//     （DesktopTopOverlay 的非桌面分支，本轮上游改动加的就是它）——React 的 isSidebarVisible
-//     仍是唯一状态源，端侧只投影，不写第二份状态。判"开着"读的是 shell 上那个 CSS 变量的值
-//     （>1px 就是 React 说侧栏该可见），不是我写在面板上的 style——读自己写的东西会自锁。
-//   - 抽屉里点任务行 / 项目行（`[data-task-item-key]`、`[data-testid^="workspace-item-"]`）之后
-//     自动收起：手机上开抽屉就是为了选一条会话，选完还盖着内容就是挡路。只在冒泡阶段补一次
-//     代点，不 preventDefault、不改事件——行本身照旧由 React 处理。
-//
-// z 轴：主列的 composer dock 是 z-20 的全宽层（ConversationTimeline.tsx:1911 那条注释就是它的
-// 事故记录），浮层工具组也是 z-20 —— 抽屉 30 / 遮罩 25 都压在它们上面，展开时内容整体让位，
-// 这是移动端抽屉的标准形态。收起态入口（☰，浮层里）本来就可见；展开态靠点遮罩或选行收起，
-// 不需要 ☰ 活着。
-//
-// 桥/旗子不在（桌面 harness、宽屏）时这条整体 no-op —— 桌面跑的是同一份 bundle，不能互相影响。
-
-/** 上游 `#sidebar` 面板与它在 shell 上的可见性变量（WorkspaceShellLayout.tsx:106/1534）。 */
-const SIDEBAR_SELECTOR = "#sidebar";
+// React 持有侧栏状态，CSS 根据视口方向把同一面板投影为抽屉或并排列。
+// 移动壳只补充遮罩、触摸手势及原生返回键状态。
 const SHELL_SELECTOR = "[data-workspace-shell]";
-const PANEL_WIDTH_VAR = "--workspace-sidebar-panel-width";
+const SIDEBAR_VISIBLE_ATTR = "data-zcode-sidebar-visible";
+const SETTINGS_SURFACE_ATTR = "data-root-workspace-surface";
+const RIGHT_DRAWER_SELECTOR = '[data-testid="mobile-side-pane-drawer"]';
+const SETTINGS_BACK_SELECTOR = '[data-testid="settings-back-button"]';
+const PORTRAIT_QUERY = "(orientation: portrait)";
 const SIDEBAR_TOGGLE_SELECTOR = '[data-testid="web-sidebar-toggle"]';
 /** 抽屉里点一下就自动收起的两类行：任务行（TaskListItem.tsx 的 data-task-item-key）与项目 tab。 */
 const DRAWER_DISMISS_SELECTOR = "[data-task-item-key], [data-testid^='workspace-item-']";
@@ -46,6 +24,8 @@ const SWIPE_OPEN_THRESHOLD_PX = 60;
 
 let scrim: HTMLDivElement | null = null;
 let installed = false;
+let portrait: MediaQueryList | null = null;
+let diagnosedShell: Element | null = null;
 
 function doc(): Document | null {
   return globalThis.document ?? null;
@@ -55,29 +35,12 @@ function isNarrow(): boolean {
   return doc()?.documentElement.classList.contains("zcode-narrow") === true;
 }
 
-/** 侧栏形态闸门（0.4.9，用户点名"竖屏放成覆盖、横屏并排""侧栏该和对话同层、别叠上去卡住
- *  回不去"）：**竖屏（含方形）覆盖成抽屉 + 遮罩，横屏并排走 React 原生 inline 布局**。
- *  横屏时侧栏与主列同层并排、谁也不盖谁——☰ 收起/展开都正常，没有遮罩挡"回去"的路，
- *  这正是装机"卡住没法回去"的结构根因解法。竖屏放不下并排（侧栏 264+对话≥360 逼近屏宽），
- *  才叠成 fixed 抽屉，配边缘滑动收起手势（见下 installNarrowSidebarDrawer）。
- *  前提仍是触屏旗子挂着（armNarrowFlag，用户设的"触屏优化开关"）——键鼠宽屏一律 inline。 */
 function isDrawerMode(): boolean {
-  if (!isNarrow()) return false;
-  const w = globalThis.innerWidth || 0;
-  const h = globalThis.innerHeight || 0;
-  return h >= w; // 竖屏/方形 → 覆盖；横屏 → 并排
+  return isNarrow() && portrait?.matches === true;
 }
 
-function sidebar(): HTMLElement | null {
-  return doc()?.querySelector(SIDEBAR_SELECTOR) ?? null;
-}
-
-/** 打开态从 shell 上的 React 变量读：这是我从不写的字段，读它才是读"React 的意图"。 */
-function reactSaysVisible(): boolean {
-  const shell = doc()?.querySelector(SHELL_SELECTOR);
-  if (!shell) return false;
-  const raw = getComputedStyle(shell).getPropertyValue(PANEL_WIDTH_VAR).trim();
-  return (Number.parseFloat(raw) || 0) > 1;
+function reactSaysVisible(shell = doc()?.querySelector(SHELL_SELECTOR)): boolean {
+  return shell?.getAttribute(SIDEBAR_VISIBLE_ATTR) === "1";
 }
 
 function ensureScrim(): HTMLDivElement | null {
@@ -86,24 +49,11 @@ function ensureScrim(): HTMLDivElement | null {
   if (scrim?.isConnected) return scrim;
   const el = d.createElement("div");
   el.id = "zcode-narrow-scrim";
-  // 遮罩 25、抽屉 30：都压过主列的 z-20 dock 与浮层（见文件头的 z 轴说明）。
-  el.style.cssText =
-    "position:fixed;inset:0;z-index:25;background:rgba(0,0,0,0.45);opacity:0;pointer-events:none;transition:opacity 200ms ease";
+  el.hidden = true;
   d.body.appendChild(el);
   scrim = el;
   return el;
 }
-
-/** 把行内样式全部擦掉：#sidebar 的 React 样式只有 class（宽度走 shell 变量），不会误伤。 */
-function clearPanel(panel: HTMLElement): void {
-  panel.removeAttribute("style");
-  panel.removeAttribute("inert");
-  delete panel.dataset.zcodeDrawer;
-}
-
-/** 投影幂等守卫：记录最后一次真正写过的目标，同值不重写（重写会叫醒观察器自己，空转成环）。 */
-let lastPanel: HTMLElement | null = null;
-let lastKey = "";
 
 /**
  * 抽屉开合状态推给原生（0.4.9，用户点名"从边缘滑动触发返回键也是收起"）：
@@ -113,11 +63,7 @@ let lastKey = "";
  */
 let lastPushedDrawerOpen: boolean | null = null;
 let lastPushedInSettings: boolean | null = null;
-/** 右侧抽屉开合的缓存投影：观察器更新它，sync() 只读值，不再每帧查一次全文档。 */
-let sideDrawerOpen = false;
 function pushDrawerOpen(open: boolean): void {
-  // 右侧抽屉由sidePaneState拥有；原生返回只消费两侧抽屉是否可关闭的投影。
-  open = open || (!coveredBySettingsLayer() && sideDrawerOpen);
   if (lastPushedDrawerOpen === open) return;
   lastPushedDrawerOpen = open;
   try {
@@ -132,7 +78,7 @@ function isSettingsPageOpen(): boolean {
   if (!d) return false;
   return (
     coveredBySettingsLayer() ||
-    d.querySelector('[data-testid="settings-back-button"]') != null
+    d.querySelector(SETTINGS_BACK_SELECTOR) != null
   );
 }
 
@@ -162,7 +108,7 @@ function handleNativeBack(): boolean {
     openDialog.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     return true;
   }
-  const settingsBack = d.querySelector<HTMLElement>('[data-testid="settings-back-button"]');
+  const settingsBack = d.querySelector<HTMLElement>(SETTINGS_BACK_SELECTOR);
   if (settingsBack) {
     settingsBack.click();
     return true;
@@ -170,32 +116,8 @@ function handleNativeBack(): boolean {
   return false;
 }
 
-/** 右侧抽屉的真实状态（面板用 aria-hidden 表达开关）。流式期 sync 每帧都会调它。 */
-function refreshSideDrawerState(): void {
-  sideDrawerOpen =
-    doc()?.querySelector('[data-testid="mobile-side-pane-drawer"][aria-hidden="false"]') != null;
-}
-
-function hideScrim(): void {
-  if (!scrim) return;
-  // 用 CSSOM 逐条写而不是 cssText +=：append 会在行内样式里堆出重复声明，
-  // 而且旧写法只在"面板消失"这一个出口上做，设置层覆盖（见下）漏掉了。
-  scrim.style.display = "none";
-  scrim.style.opacity = "0";
-  scrim.style.pointerEvents = "none";
-}
-
-/**
- * 设置层覆盖判定（0.7.1，装机"设置点进去特别暗，要点一下才恢复正常"）。
- * 设置 tab 不是整页导航：RootWorkspaceContent 把工作区壳层留在 DOM 里、只挂
- * `data-root-workspace-surface="inert"` 表示"被设置层覆盖"。于是"从抽屉点设置"
- * 这条路径上 #sidebar 既没卸载、React 也仍说抽屉开着 —— 0.6.0 那条"面板没了就收遮罩"
- * 的守卫根本不触发，黑遮罩（z-25）继续压在设置层（z-10）上：整屏发暗，点一下又被
- * 遮罩代点收起（sync 这才把遮罩撤掉）＝用户看到的"点一下才恢复"。
- * 覆盖期间抽屉与遮罩都该离场；投影状态复位，返回工作区时由观察器重新投影。
- */
 function coveredBySettingsLayer(): boolean {
-  return doc()?.querySelector('[data-root-workspace-surface="inert"]') != null;
+  return doc()?.querySelector('[' + SETTINGS_SURFACE_ATTR + '="inert"]') != null;
 }
 
 /**
@@ -207,77 +129,62 @@ function coveredBySettingsLayer(): boolean {
  * 本文件只管侧栏形态，不再管版本号的显示位置。
  */
 
+let topbarDiagTimer: ReturnType<typeof setTimeout> | null = null;
+function scheduleTopbarDiag(delayMs = 450): void {
+  if (topbarDiagTimer !== null) globalThis.clearTimeout?.(topbarDiagTimer);
+  topbarDiagTimer = globalThis.setTimeout?.(() => {
+    topbarDiagTimer = null;
+    recordTopbarDiag();
+  }, delayMs) ?? null;
+}
+
+let syncRafId: number | null = null;
+
+function dismissActiveDrawer(): boolean {
+  const d = doc();
+  if (!d) return false;
+  const sidePaneScrim = d.querySelector<HTMLElement>('[data-testid="mobile-side-pane-scrim"]');
+  if (sidePaneScrim) {
+    sidePaneScrim.click();
+    return true;
+  }
+  if (!isDrawerMode() || !reactSaysVisible()) return false;
+  const toggle = d.querySelector<HTMLElement>(SIDEBAR_TOGGLE_SELECTOR);
+  if (toggle) {
+    toggle.click();
+    return true;
+  }
+  return false;
+}
+
 function sync(): void {
+  const d = doc();
+  if (!d) return;
+  const shell = d.querySelector(SHELL_SELECTOR);
+  if (shell !== diagnosedShell) {
+    diagnosedShell = shell;
+    if (shell) scheduleTopbarDiag();
+  }
   const inSettings = isSettingsPageOpen();
+  const drawerMode = !inSettings && isDrawerMode();
+  const leftOpen = drawerMode && reactSaysVisible(shell);
+  const rightOpen = drawerMode && d.querySelector(RIGHT_DRAWER_SELECTOR + '[aria-hidden="false"]') != null;
+  if (leftOpen) {
+    const el = ensureScrim();
+    if (el) el.hidden = false;
+  } else if (scrim) {
+    scrim.hidden = true;
+  }
   pushInSettings(inSettings);
-  const panel = sidebar();
-  if (!panel) {
-    // 0.6.0（用户报"侧边栏进设置整个画面变暗，点一下才恢复"）：进设置页这类整页导航会把
-    // #sidebar 连根卸掉——旧代码在这里直接 return，遮罩还挂在屏上（opacity 1、吃点击），
-    // 用户看到的"变暗"就是它；再点一下遮罩代点了 toggle 才"恢复"。面板没了 = 抽屉态
-    // 不存在，遮罩必须跟着走。lastPanel/lastKey 一并复位，回来时能重新投影。
-    hideScrim();
-    lastPanel = null;
-    lastKey = "";
-    pushDrawerOpen(false);
-    return;
-  }
-  // 覆盖态走与"面板没了"同一套收场：遮罩离场 + 投影复位（返回时重建）。
-  if (inSettings) {
-    hideScrim();
-    lastPanel = null;
-    lastKey = "";
-    pushDrawerOpen(false);
-    return;
-  }
-  // 0.4.9 形态闸门（用户点名"竖屏覆盖、横屏并排""侧栏该和对话同层、别叠上去卡住回不去"）：
-  // 只有竖屏（isDrawerMode）才把 #sidebar 投影成 fixed 抽屉 + 遮罩；横屏**不投影**，走 React
-  // 原生 inline 布局——侧栏与主列同层并排、谁也不盖谁，☰ 收起/展开都正常、没有遮罩挡回不去的路。
-  // 旋转会触发 resize → sync 重跑，形态随方向切换；触屏旗子（大按钮等）仍恒定不随旋转。
-  const drawerActive = isDrawerMode();
-  if (!drawerActive) {
-    if (panel.dataset.zcodeDrawer === "1") clearPanel(panel);
-    hideScrim();
-    lastPanel = null;
-    lastKey = "";
-    pushDrawerOpen(false);
-    return;
-  }
-  const opened = reactSaysVisible();
-  pushDrawerOpen(opened);
-  const key = `${opened ? "open" : "closed"}`;
-  if (panel === lastPanel && key === lastKey) return;
-  lastPanel = panel;
-  lastKey = key;
-  panel.dataset.zcodeDrawer = "1";
-  // 上游的过渡只认 width/opacity；fixed 之后 width 不再变（宽度恒为抽屉宽），动画归 transform。
-  // 行内 background：#sidebar 本身透明（桌面时由外层供底），fixed 之后必须自己有不透明底，
-  // 否则遮罩会从内容底下透出来。--color-background 随 .dark 翻转，深浅色都对。
-  panel.style.cssText = [
-    "position:fixed",
-    "top:0",
-    "bottom:0",
-    "left:0",
-    "z-index:30",
-    "width:" + DRAWER_WIDTH_CSS,
-    "max-width:" + DRAWER_WIDTH_CSS,
-    "background:var(--color-background)",
-    "pointer-events:auto",
-    "opacity:1",
-    "transform:translateX(" + (opened ? "0" : "-102%") + ")",
-    "transition:transform 200ms ease",
-    "box-shadow:" + (opened ? "2px 0 16px rgba(0,0,0,0.35)" : "none"),
-  ].join(";");
-  // 收起的抽屉对无障碍与焦点都该"不在场"：inert 比 pointer-events 更彻底，
-  // hidden/display:none 会打断 React 对面板的测量。
-  if (opened) panel.removeAttribute("inert");
-  else panel.setAttribute("inert", "");
-  const el = ensureScrim();
-  if (el) {
-    el.style.display = opened ? "block" : "none";
-    el.style.opacity = opened ? "1" : "0";
-    el.style.pointerEvents = opened ? "auto" : "none";
-  }
+  pushDrawerOpen(leftOpen || rightOpen);
+}
+
+function scheduleSync(): void {
+  if (syncRafId !== null) return;
+  syncRafId = requestAnimationFrame(() => {
+    syncRafId = null;
+    sync();
+  });
 }
 
 /** 窄屏旗子（0.4.8 重做）：设置页"触屏设备显示优化"开关（键 zcode-mobile.touchOptimized）
@@ -303,72 +210,47 @@ function armNarrowFlag(): void {
   };
   const apply = () => {
     d.documentElement.classList.toggle("zcode-narrow", resolve());
-    sync();
+    scheduleSync();
   };
   apply();
   // 设置页开关广播（TouchOptimizedSwitchRow）：翻旗子并重投影抽屉。
   globalThis.addEventListener?.(TOUCH_OPT_EVENT, apply);
 }
 
-/**
- * React 首帧之后才挂载出 #sidebar：0.3.8 首版用"400 帧 rAF 预算"等它，装机 e2e 证明这条错了——
- * 端侧 boot 要等 wasm/sqlite/首装引导走完才渲染 shell，6.6 秒的预算在它挂载前就烧完了，
- * 之后没有任何东西再叫醒投影（旗子和按钮都对，唯独抽屉没出来）。改成挂载敏感的搜索：
- * 一个 body 子树观察器，每来一次变更试找一次，找到即断开自己、换成两个窄观察器
- * （#sidebar 的 class/style 与 shell 的 style——React 的可见性只写在这两处）。
- * 计数上限只是极端宿主的兜底（永远没挂载时别留一个无限订阅）。
- */
+const SHELL_STATE_SELECTOR = [
+  SHELL_SELECTOR,
+  "[" + SETTINGS_SURFACE_ATTR + "]",
+  SETTINGS_BACK_SELECTOR,
+  RIGHT_DRAWER_SELECTOR,
+].join(",");
+
+function containsShellState(nodes: NodeList): boolean {
+  for (const node of nodes) {
+    if (node instanceof Element && (node.matches(SHELL_STATE_SELECTOR) || node.querySelector(SHELL_STATE_SELECTOR))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function attachObservers(): void {
   const d = doc();
   if (!d?.body) return;
-  let searchTries = 0;
-  const settle = () => {
-    search.disconnect();
-    const panel = sidebar();
-    if (!panel) return;
-    const mo = new MutationObserver(() => sync());
-    mo.observe(panel, { attributes: true, attributeFilter: ["class", "style", "aria-hidden", "inert"] });
-    const shell = d.querySelector(SHELL_SELECTOR);
-    if (shell) mo.observe(shell, { attributes: true, attributeFilter: ["style"] });
-    // 整页导航观察（0.6.0，用户报"侧边栏进设置画面变暗"）：settle 之后 body 子树的增删
-    // （进设置/插件市场这类整页替换，把 #sidebar 连根卸掉）只有这里看得见——面板自己的
-    // observer 随节点离场失效。sync 幂等且有 lastKey 短路，流式期间的 DOM 抖动只做
-    // querySelector + 早退；rAF 合帧防高频重排。
-    // 0.7.7 补（用户报"进设置变暗没完全解决"）：RootWorkspaceContent 把覆盖标记做成
-    // **同一元素上的属性翻转**（data-root-workspace-surface="inert"⇄"interactive"），设置层
-    // 一旦挂载过就常驻——第二次进设置零 childList 变化，childList-only 的本观察器永不触发，
-    // sync() 里 coveredBySettingsLayer() 判对了也没有人叫醒它，遮罩继续压在设置层上＝偶发变暗。
-    // 属性必须进同一批观察：attributeFilter 收窄到这一个键，开销可忽略。
-    let navScheduled = false;
-    const navMo = new MutationObserver(() => {
-      if (navScheduled) return;
-      navScheduled = true;
-      requestAnimationFrame(() => {
-        navScheduled = false;
-        // 右侧抽屉的开关就体现在这个属性上：在这里更新缓存，sync() 就不必每帧查文档。
-        refreshSideDrawerState();
-        sync();
-      });
+  // 仅工作区/设置/右抽屉的挂载与标记翻转需要同步；流式文本、图标和列表的变更不查询整个文档。
+  new MutationObserver((records) => {
+    const shellChanged = records.some((record) => {
+      if (record.type === "childList") {
+        return containsShellState(record.addedNodes) || containsShellState(record.removedNodes);
+      }
+      return record.attributeName !== "aria-hidden" || (record.target as Element).matches(RIGHT_DRAWER_SELECTOR);
     });
-    navMo.observe(d.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["data-root-workspace-surface", "aria-hidden"],
-    });
-    // 顶栏证人（0.4.7）：#sidebar 与浮层按钮同一棵 React 树挂载，settle 时两者都在 DOM 里了。
-    // 拍三枪（0/1.5s/4s）覆盖"按钮晚于侧栏挂载"的宿主差异；旋转/缩放由 resize 那条补记。
-    recordTopbarDiag();
-    globalThis.setTimeout?.(recordTopbarDiag, 1500);
-    globalThis.setTimeout?.(recordTopbarDiag, 4000);
-    sync();
-  };
-  const search = new MutationObserver(() => {
-    if (sidebar()) settle();
-    else if (++searchTries > 4000) search.disconnect();
+    if (shellChanged) scheduleSync();
+  }).observe(d.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: [SIDEBAR_VISIBLE_ATTR, SETTINGS_SURFACE_ATTR, "aria-hidden"],
   });
-  search.observe(d.body, { childList: true, subtree: true });
-  if (sidebar()) settle(); // 已经挂载（热重载/桌面 harness 二次 boot）就直接收工
 }
 
 /**
@@ -384,27 +266,42 @@ function attachObservers(): void {
  *  3. 抽屉展开时 ☰ 会被遮罩盖住（标准移动抽屉形态）：点遮罩 = 收起，见下面的点击代理。
  */
 const NARROW_CSS = `
+/* 旋转由 CSS 直接切换布局；等待 JS 时也不会残留横屏遮罩。 */
+#zcode-narrow-scrim { display:none; opacity:0; pointer-events:none; }
+@media ${PORTRAIT_QUERY} {
+  html.zcode-narrow [data-workspace-shell] > #sidebar {
+    position:fixed;
+    inset:0 auto 0 0;
+    z-index:30;
+    width:min(264px, 82vw);
+    max-width:82vw;
+    background:var(--color-background);
+    opacity:1;
+    transform:translateX(-102%);
+    transition:transform 200ms ease;
+  }
+  html.zcode-narrow [data-workspace-shell][data-zcode-sidebar-visible="1"] > #sidebar {
+    transform:translateX(0);
+    box-shadow:2px 0 16px rgba(0,0,0,.35);
+  }
+  html.zcode-narrow #zcode-narrow-scrim:not([hidden]) {
+    display:block;
+    opacity:1;
+    pointer-events:auto;
+    position:fixed;
+    inset:0;
+    z-index:25;
+    background:rgba(0,0,0,.45);
+  }
+}
+[data-mobile-remote-root-host="true"] > .h-dvh { height:100%; }
 html.zcode-narrow [data-app-usage] button { min-height:44px; }
 html.zcode-narrow [data-app-usage] [role="tablist"] { height:auto; min-height:44px; }
 html.zcode-narrow [data-usage-heatmap-scroll] { overscroll-behavior-x:contain; }
-/* 顶栏那一排浮层按钮（☰/返回/前进/新建）：装机逐版反馈"继续下移并调大"，每一版都在上一版
-   基础上再抬一档（0.3.9 44px → 0.3.10 48px → 0.4.0 56px → 本版 68px；下移 0.5→1.25→2rem）。
-   冲突的真相：0.3.8 起原生已给 WebView setPadding(状态栏高度)（M9 top=94 证明通道在），
-   内容本来就画在状态栏以下；这里**不叠状态栏高度**（会双重下移），只做用户要的下移+调大。
-   env(safe-area-inset-top) 在 Android WebView 恒 0（§1.5.19），--zcs-inset-top 又和原生
-   padding 重复计数 —— 两个都不能用，固定 rem 偏移最稳。输入条那排不在状态栏下，保持 44px。 */
-/* 顶栏浮层（☰/返回/新建）。0.4.9 重做（装机截图：开触屏后 ☰ 大得离谱、右侧小钮与它
-   尺寸失衡，"任务 1"标题与浮层错位）：
-   - **72px/2rem 是过头**——那是"旗子没挂、从没生效"时代按截图盲加的档（每版再抬一档
-     都没人看见；0.4.8 开关一生效立刻全暴露）。统一收到 44px 目标（触控底线）+
-     1.25rem 图标：上游桌面本来就是 16px 图标（size-4，桌面用户看着没问题），该放大的是
-     按钮本体不是图标。
-   - top 3rem→1rem：原生 setPadding 之后视口从状态栏以下开始，1rem 只是手指留空；
-     上游浮层自带 h-14（56px）容器，44px 按钮居中。容器 class 含 "@container/topoverlayer"
-     （Tailwind 容器查询名）——属性子串匹配照常有效，top 覆盖 .top-0/.top-1 靠特异度压制。
-   - 前进钮（forward）上游没挂 testid，靠容器内 button 全覆盖。 */
+/* 顶栏浮层（☰/返回/前进/新建）：原生 MainActivity 已通过 WebView LayoutParams.margins
+   将状态栏/刘海/导航条/IME 完整让出，HTML 视口从安全区下方开始，0.5rem 留白即可避免压边。 */
 html.zcode-narrow [class*="topoverlayer"] {
-  top: 1rem;
+  top: 0.5rem;
 }
 /* 0.4.10 裁切修复：桌面探针（topbar-clip-probe.mjs）抓到 inline-flex overflow-hidden
    sw=44/cw=28 这个容器——上游把新建钮包进固定 w-7(28px)+overflow-hidden 的显隐动画包装
@@ -463,34 +360,56 @@ html.zcode-narrow [data-testid="workspace-help-menu-trigger"] svg {
   width: 1.25rem;
   height: 1.25rem;
 }
-/* 标题行到浮层下面：顶部留白 = 浮层的 1rem + 一排 44px（2.75rem）+ 半行呼吸（0.75rem）= 4.5rem
-   （正好接住浮层底沿：top 1rem + h 3.5rem）。标题与主列头部动作组（侧栏/终端/帮助/更多）
-   在第二行同线——装机截图"错位"的真相是浮层（top:3rem）和头部动作（padding-top 120px）
-   两行脱节 + 尺寸悬殊（72 vs 28），统一 44px/1.25rem 后这就是标准的移动双行头部。 */
+/* 标题行到浮层下面：顶部留白 = 浮层 0.5rem + h-14 (3.5rem) = 4rem，标题与动作组紧接浮层底沿。 */
 html.zcode-narrow [data-testid="workspace-header"] {
-  padding-top: 4.5rem;
+  padding-top: 4rem;
   padding-left: 0.5rem;
-  height: calc(4.5rem + 3rem);
+  height: calc(4rem + 3rem);
 }
-/* 0.5.0：桌面窗控让位的左偏移在触屏上必须连**内层 div**一起钉死（用户点名"任务标题的
-   左右移动和侧边栏的弹出收起匹配反了"＋"顶栏放大后部分区域遮挡错位"）。
-   机制（WorkspaceHeader.tsx）：shouldOffsetHeaderForWindowControls = !isSidebarVisible，
-   侧栏**收起**时给标题行加 pl-38（152px）——那是给桌面左上角窗控钮留的位。抽屉形态里
-   这个判定整个是反的：关抽屉 → isSidebarVisible=false → 标题猛地右移 152px（用户看到
-   "收起时标题往右弹"＝和开合方向拧着）；开抽屉 → 标题左移。右移还把标题可用宽度吃掉
-   152px，放大后的头部动作组（右缘）就撞上了标题——"遮挡错位"也是这同一条。
-   端上没有窗控钮可让位：把内层（带 p-2 + pl-38 的那个 flex div，h-12 是它的独有类）
-   钉成恒定 0.5rem，标题从此不随侧栏开合位移。特异度 0-2-1 > Tailwind 的 pl-38（0-1-0），
-   顺序无关地压制。 */
 html.zcode-narrow [data-testid="workspace-header"] > div.h-12 {
   padding-left: 0.5rem;
 }
-/* 整页视图的正文让出浮层行（0.6.0，装机截图"插件市场标题被浮层压住"）：插件市场/自动化
-   这类整页 main 没有 workspace-header 那层 4.5rem 位移，标题直接从视口顶部开始，
-   ☰/返回/新建 浮层（top 1rem + 44px）正好压在标题上。用 :has() 钉住"正文列里有这页
-   标题"的容器，整列一起下移——标题、副标题、动作行同进退。 */
-html.zcode-narrow main div.mx-auto:has(> [data-testid="plugin-store-title"]) {
-  padding-top: 4.5rem;
+/* 整页视图（自动化 / 工作流 / 插件市场）正文让出浮层行：
+   旧规则 :has(> [data-testid="plugin-store-title"]) 因 plugin-store-root 包裹层不命中，
+   且完全遗漏了自动化/工作流页面。这里同时按 WorkspaceShellLayout 的 data-workspace-fullpage-main
+   标记与内容特征兜底，确保本地和远程所有全页视图都不被浮层遮挡。 */
+html.zcode-narrow [data-workspace-fullpage-main="true"],
+html.zcode-narrow main:has([data-automations-content]),
+html.zcode-narrow main:has([data-testid="plugin-store-root"]) {
+  padding-top: 4rem;
+}
+html.zcode-narrow [data-testid="settings-page"] main h2 {
+  padding-right: 2.5rem;
+}
+/* 横屏矮视口紧凑适配：主列标题行与顶栏浮层同行并排，省出 4rem 垂直高度，避免底部发送按钮被裁切。 */
+@media (max-height: 520px) and (min-width: 600px) {
+  html.zcode-narrow [class*="topoverlayer"] {
+    top: 0.25rem;
+  }
+  html.zcode-narrow [data-testid="workspace-header"] {
+    padding-top: 0;
+    height: 3.5rem;
+  }
+  html.zcode-narrow [data-workspace-shell][data-zcode-sidebar-visible="0"] [data-testid="workspace-header"] > div.h-12 {
+    padding-left: 12.25rem;
+  }
+  html.zcode-narrow [data-workspace-shell][data-zcode-sidebar-visible="1"] [data-testid="workspace-header"] > div.h-12 {
+    padding-left: 0.5rem;
+  }
+  html.zcode-narrow [data-workspace-shell][data-zcode-sidebar-visible="0"] [data-workspace-fullpage-main="true"],
+  html.zcode-narrow [data-workspace-shell][data-zcode-sidebar-visible="0"] main:has([data-automations-content]),
+  html.zcode-narrow [data-workspace-shell][data-zcode-sidebar-visible="0"] main:has([data-testid="plugin-store-root"]) {
+    padding-top: 3.75rem;
+  }
+  html.zcode-narrow [data-workspace-shell][data-zcode-sidebar-visible="1"] [data-workspace-fullpage-main="true"],
+  html.zcode-narrow [data-workspace-shell][data-zcode-sidebar-visible="1"] main:has([data-automations-content]),
+  html.zcode-narrow [data-workspace-shell][data-zcode-sidebar-visible="1"] main:has([data-testid="plugin-store-root"]) {
+    padding-top: 0.5rem;
+  }
+  html.zcode-narrow [data-testid="v4-timeline"] > div::before {
+    flex-basis: 3.6rem;
+    min-height: 3.6rem;
+  }
 }
 `;
 
@@ -551,6 +470,9 @@ export function installNarrowSidebarDrawer(): void {
   const d = doc();
   if (!d) return;
   installed = true;
+  portrait = globalThis.matchMedia(PORTRAIT_QUERY);
+  if (portrait.addEventListener) portrait.addEventListener("change", scheduleSync);
+  else portrait.addListener(scheduleSync);
   ensureNarrowCss();
 
   armNarrowFlag();
@@ -574,9 +496,10 @@ export function installNarrowSidebarDrawer(): void {
         toggle?.click();
         return;
       }
-      // 抽屉里选完任务/项目就收起：只在命中行且抽屉**开着**时补一次代点，不改事件本身。
-      // 判"开着"用 reactSaysVisible()（React 的可见意图），不用 inert 属性 —— open 态是我们主动
-      // removeAttribute("inert")，getAttribute 恰好回 null，拿它当"开着"会把这条判反。
+      // 抽屉里点设备切换列表项时由切换器自己决定何时关闭或切 Root，避免误关下拉面板。
+      if (target.closest("[data-mobile-target-switcher]")) return;
+      // 抽屉里选完任务/项目就收起：只在命中行且抽屉**开着**时延迟到当前事件冒泡结束后再收起，
+      // 避免在 capture 阶段同步 toggle 把 #sidebar 设为 inert 截断 React 对本次点击的响应。
       if (!target.closest(DRAWER_DISMISS_SELECTOR)) return;
       // 0.4.10（装机"竖屏点归档，侧边栏就缩回去，没法归档"）：任务行右侧的归档/置顶/文件树
       // 都是嵌在 [data-task-item-key] 行内的 <button>（TaskListItem.tsx:432/446/499），
@@ -584,42 +507,24 @@ export function installNarrowSidebarDrawer(): void {
       // （让按钮的 React onClick 正常跑）；点行的非按钮区（标题文字）才收起。项目 tab 不受影响。
       if (target.closest("[data-task-item-key] button, [data-task-item-key] [role='button']")) return;
       if (!reactSaysVisible()) return;
-      toggle?.click();
+      globalThis.setTimeout(() => {
+        if (!isDrawerMode() || !reactSaysVisible()) return;
+        d.querySelector<HTMLElement>(SIDEBAR_TOGGLE_SELECTOR)?.click();
+      }, 0);
     },
     { capture: true },
   );
-  globalThis.addEventListener?.("resize", () => {
-    sync();
-    // 顶栏证人补记（0.4.7）：旋转/分屏后 rect 会变，装机的判据要读得到最后一帧。
-    recordTopbarDiag();
-  });
-  globalThis.addEventListener?.("orientationchange", () => {
-    // 旋转后 innerWidth 要下一帧才稳定，与上游那条 resize idle 的动机同一条。
-    globalThis.setTimeout?.(sync, 120);
+  globalThis.addEventListener?.("resize", () => scheduleTopbarDiag(500), { passive: true });
+  d.addEventListener?.("visibilitychange", () => {
+    if (d.visibilityState === "visible") {
+      scheduleSync();
+    }
   });
 
-  // 边缘滑动开合抽屉（0.4.4 初版只做"开"；0.4.7 补双向；0.4.9 修"收起后划不出"）。
-  // 判态用**抽屉的实际几何**（panel 的 rect），不再读 React 意图（reactSaysVisible）：
-  // 装机"收起了就没法呼出"的机制——React 的 shell 变量与用户看到的像素任何一次脱节
-  // （订阅晚一拍、过渡中间帧、状态复位），touchstart 就会把开/关判反：说"还开着"就把
-  // 右滑登记成"收"候选，而收需要划满向左 60px——用户向左划了也不开、向右划更不开，
-  // 抽屉关死了却再也划不出来。像素不会说谎：rect.right>1 才算开着。
-  // 两条克制保留：开=起点在左缘带内且水平向右显著支配纵向；收=向左同样支配。
-  // 兜底（同一次问题的另一半）：抽屉开着时上游 ☰ 被遮罩盖住（z 30>20），短横划（够不上
-  // 阈值但方向明确的水平滑动）在 touchend 按一次"切换"——没有它，用户划不开遮罩里的按钮
-  // 又够不上手势阈值时，就真的只剩"点遮罩收起"一条路了。
+  // 手势读取 React 的目标状态，避免重新测量过渡动画里的面板。
   let swipe: { x: number; y: number } | null = null;
-  const drawerVisible = (): boolean => {
-    const panel = sidebar();
-    if (!panel) return false;
-    // 读 sync **同步写入的目标值**（inline transform），不是 getBoundingClientRect 的动画瞬时值：
-    // 开合有 200ms transform 过渡，动画途中读 rect 会把"正在打开"误判成"关着"，再点一次
-    // ☰ 就是"开了又关"的抖动。style.transform 在 sync 那一拍就落定（0 或 -102%），不受动画摆布。
-    const tf = panel.style.transform || "";
-    if (tf === "") return false; // 没被投影成抽屉（不该在窄屏出现，保守当关）
-    return !/translateX\(\s*-/.test(tf); // 含负位移 = 移出左缘 = 关；translateX(0) = 开
-  };
   (globalThis as { __zcodeHandleBack?: () => boolean }).__zcodeHandleBack = handleNativeBack;
+  (globalThis as { __zcodeDismissDrawer?: () => boolean }).__zcodeDismissDrawer = dismissActiveDrawer;
   d.addEventListener(
     "touchstart",
     (event) => {
@@ -631,20 +536,20 @@ export function installNarrowSidebarDrawer(): void {
       // 开着 → 登记滑动（起点不限：scrim 罩屏，横滑哪都算划走）。
       // 关着 → 只有左缘带内的起点才算"呼出"候选。
       swipe =
-        drawerVisible() || t.clientX <= EDGE_BAND_PX ? { x: t.clientX, y: t.clientY } : null;
+        reactSaysVisible() || t.clientX <= EDGE_BAND_PX ? { x: t.clientX, y: t.clientY } : null;
     },
     { passive: true },
   );
   d.addEventListener(
     "touchmove",
     (event) => {
-      if (!swipe) return;
+      if (!swipe || !isDrawerMode()) return;
       const t = event.touches?.[0];
       if (!t) return;
       const dx = t.clientX - swipe.x;
       const dy = t.clientY - swipe.y;
       if (Math.abs(dx) <= Math.abs(dy) * 1.5) return; // 纵向主导：不是边缘手势
-      const opened = drawerVisible();
+      const opened = reactSaysVisible();
       const fired = opened ? dx <= -SWIPE_OPEN_THRESHOLD_PX : dx >= SWIPE_OPEN_THRESHOLD_PX;
       if (fired) {
         // 判定成立即清空，避免同一次滑动重复触发（touchend 前还会连续回调 touchmove）。
@@ -662,11 +567,12 @@ export function installNarrowSidebarDrawer(): void {
       const dx = t ? t.clientX - swipe.x : 0;
       const dy = t ? t.clientY - swipe.y : 0;
       swipe = null;
+      if (!isDrawerMode()) return;
       // 短横划兜底：够不上阈值（24px~阈值之间）但方向明确、基本纯水平的滑动，
       // 视为"想开/想收"的一次拨动。纵向分量 ≤20px 排除列表滚动收尾的斜划。
       const horizontalFlick = Math.abs(dx) >= 24 && Math.abs(dx) > Math.abs(dy) * 1.5 && Math.abs(dy) <= 20;
       if (!horizontalFlick) return;
-      const opened = drawerVisible();
+      const opened = reactSaysVisible();
       const wants = opened ? dx < 0 : dx > 0;
       if (wants) doc()?.querySelector<HTMLElement>(SIDEBAR_TOGGLE_SELECTOR)?.click();
     },
@@ -675,5 +581,4 @@ export function installNarrowSidebarDrawer(): void {
   d.addEventListener("touchcancel", () => {
     swipe = null;
   }, { passive: true });
-  sync();
 }

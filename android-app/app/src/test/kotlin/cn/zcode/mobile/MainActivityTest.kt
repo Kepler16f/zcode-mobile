@@ -2,7 +2,9 @@ package cn.zcode.mobile
 
 import android.content.Context
 import android.graphics.Color
+import android.os.Environment
 import android.os.Looper
+import java.io.File
 import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
@@ -118,6 +120,25 @@ class MainActivityTest {
                 assertEquals(dark, activity.getSharedPreferences("zcode-ui-chrome", Context.MODE_PRIVATE)
                     .getBoolean(UIChromeBridge.KEY_DARK, !dark))
             }
+        }
+    }
+
+    @Test
+    fun zcodePathsVirtualizesPrivateAndExternalResolvedCwds() {
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            val privateProj = File(ZcodePaths.workspaceRoot(activity), "work/ProjB").apply { mkdirs() }
+            assertEquals("/work/ProjB", ZcodePaths.virtualizeResolvedPath(activity, privateProj))
+            assertEquals("/", ZcodePaths.virtualizeResolvedPath(activity, ZcodePaths.workspaceRoot(activity)))
+            val extRoot = Environment.getExternalStorageDirectory()
+            val extProj = File(extRoot, "Download/ProjA")
+            val expectedExt =
+                if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R || Environment.isExternalStorageManager()) {
+                    "/sdcard/Download/ProjA"
+                } else {
+                    extProj.absolutePath
+                }
+            assertEquals(expectedExt, ZcodePaths.virtualizeResolvedPath(activity, extProj))
         }
     }
 }

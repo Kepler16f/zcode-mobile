@@ -30,6 +30,7 @@ import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useRemoteConnectionEntryVisibility } from "@/hooks/useRemoteConnectionEntryVisibility.js";
 import { cn } from "@/components/lib/utils.js";
 import { getPathLeaf } from "@/lib/path.js";
+import { resolveWorkspacePurpose } from "@/lib/workspacePurpose.js";
 import {
   formatRemoteWorkspaceTargetSubtitle,
   hasRemoteWorkspaceIdentity,
@@ -227,7 +228,11 @@ export function ChatEmptyWorkspacePreviewMenu({
         workspaceIdentity,
       }),
     ) ?? null;
-  const isConversationWorkspace = currentWorkspaceTab?.workspacePurpose === "conversation";
+  const isConversationWorkspace =
+    resolveWorkspacePurpose({
+      workspacePath: currentWorkspaceTab?.workspacePath ?? workspacePath,
+      workspacePurpose: currentWorkspaceTab?.workspacePurpose,
+    }) === "conversation";
   const canDetachProject =
     allowConversationWorkspaceSelection &&
     allowConversationWorkspaceDetach &&
@@ -246,7 +251,7 @@ export function ChatEmptyWorkspacePreviewMenu({
     () =>
       filterVisibleWorkspaceMenuTabs({
         workspaceTabs: workspaceTabs.filter(
-          (workspaceTab) => workspaceTab.workspacePurpose !== "conversation",
+          (workspaceTab) => resolveWorkspacePurpose(workspaceTab) !== "conversation",
         ),
         homeWorkspaceLabel,
         searchQuery: workspaceSearchQuery,

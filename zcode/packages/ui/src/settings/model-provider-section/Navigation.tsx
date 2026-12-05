@@ -96,6 +96,13 @@ function ModelProviderNavigationButton({
 }) {
   const isSelected = item.key === selectedNodeKey;
   const isLoadingItem = item.type === "codingPlanLoading";
+  // Start Plan 已生效时，按当前账号的权益点亮角标。可执行模型仍由 Registry 发布。
+  const startPlanAvailable =
+    item.type === "codingPlan" &&
+    isStartPlanModelProviderId(item.presetId) &&
+    item.provider?.accountState?.availability === "available" &&
+    item.provider.accountState.entitled &&
+    item.provider.accountState.current !== false;
   const inactiveItemClassName = "border-transparent text-foreground hover:border-border-hover/60";
 
   return (
@@ -130,6 +137,7 @@ function ModelProviderNavigationButton({
         {"provider" in item ? (
           <ProviderStatusIndicator
             provider={item.type === "preset" ? item.statusProvider : item.provider}
+            startPlanAvailable={startPlanAvailable}
           />
         ) : null}
       </button>

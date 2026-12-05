@@ -73,7 +73,7 @@ import * as vfs from "../compat/vfs.mjs";
 import { setDataBaseDir } from "@zcode/services/deep/paths.js";
 import { createMobileProviderRuntime } from "./providers.js";
 import { createMobileCredentialService, credentialEngine } from "./credentials.js";
-import { createFetchApiClient, createMobileOAuthService, createTracedOAuthService } from "./oauth.js";
+import { createFetchApiClient, createMobileOAuthService, createTracedOAuthService, type MobileApiClient } from "./oauth.js";
 import { createQuotaApiClient } from "./quota-transport.js";
 import {
   installMobilePromoVerificationHook,
@@ -97,7 +97,7 @@ import { createMobileFileWatcherService } from "./file-watcher.js";
 import { officialCompatibilityVersion } from "./server-compat.js";
 import { createToolEngineFactory } from "./tool-engine.js";
 import { createMobileMcpRuntime } from "./mcp-runtime.js";
-import { localWorkspacePath } from "../compat/workspace-aliases.mjs";
+import { canonicalWorkspacePath, refreshWorkspaceAliases, subscribeWorkspaceAliases } from "../compat/workspace-aliases.mjs";
 import { createMobileWindowControllerService } from "./window-controller.js";
 import { notSupportedDeferred, withUnsupportedFallback, unsupportedCalls } from "./stand-in.js";
 
@@ -123,6 +123,10 @@ export interface MobileRuntime {
   sqliteEngine: string;
   /** 会话持久化的引擎；null = 没起来（对话只活在本进程，重启即失忆）。启动屏与自检报告都读它。 */
   sessionStoreEngine: string | null;
+  /** 端侧已装好的官方请求/凭据/OAuth 句柄，供远程桌面管理器直接复用本机登录凭据。 */
+  officialApiClient: MobileApiClient;
+  credentialService: ICredentialService | null;
+  oauthService: IOAuthService | null;
 }
 
 // sql.js 是内存库：byteStore 不落真盘的话，close() 之后什么都没剩下。
@@ -401,11 +405,15 @@ export async function createMobileServices(options: {
     },
   };
   const baseToolEngine = createToolEngineFactory({ onDiagnostic: trace });
+  subscribeWorkspaceAliases(() => {
+    mcpRuntime.invalidate();
+  });
   // 设置页和运行时共用实例；端侧 /root 由持久化 VFS 承载用户级数据。
   const skillsService = createSkillsService({ isDesktopRuntime: true });
   const subagentsService = createSubagentsService({ isDesktopRuntime: true });
   const toolEngine: typeof baseToolEngine = async (path, sessionId, signal) => {
-    path = localWorkspacePath(path);
+    if (path.startsWith("/mnt/")) refreshWorkspaceAliases();
+    path = canonicalWorkspacePath(path);
     const base = await baseToolEngine(path, sessionId);
     return base ? mcpRuntime.wrap(base, path, sessionId, signal) : null;
   };
@@ -417,7 +425,7 @@ export async function createMobileServices(options: {
           onDiagnostic: trace,
           sessionStore,
           toolEngine,
-          releaseWorkspaceTools: path => mcpRuntime.releaseWorkspace(localWorkspacePath(path)),
+          releaseWorkspaceTools: path => mcpRuntime.releaseWorkspace(canonicalWorkspacePath(path)),
           releaseAllTools: () => mcpRuntime.invalidate(),
           capabilities: { skillsService, subagentsService },
           memoryContext: createMobileMemoryContext(settingService),
@@ -451,6 +459,9 @@ export async function createMobileServices(options: {
   // 一张表而不是链式 register：某个服务在端侧构造不出来时，要能点名是它、并让它自己变成
   // "调用即抛错"的面，而不是整个组合根起不来、屏幕上什么都不出现。
   // 每一个 make() 都必须在闭包里惰性拿 agent —— 上游那些适配器构造时只订阅、不调用。
+  const oauthServiceInstance = credentialService
+    ? createTracedOAuthService(createMobileOAuthService(credentialService))
+    : null;
   const table: Array<{ name: string; descriptor: { channelName: string }; make: () => unknown }> = [
     { name: "settingService", descriptor: ISettingService, make: () => settingService },
     { name: "broadcastService", descriptor: IBroadcastService, make: () => createBroadcastService(null) },
@@ -568,10 +579,10 @@ export async function createMobileServices(options: {
           { name: "zcodeAgentService", descriptor: IZCodeAgentService, make: () => mobileAgent! },
         ]
       : []),
-    ...(credentialService
+    ...(credentialService && oauthServiceInstance
       ? [
           { name: "credentialService", descriptor: ICredentialService, make: () => credentialService },
-          { name: "oauthService", descriptor: IOAuthService, make: () => createTracedOAuthService(createMobileOAuthService(credentialService)) },
+          { name: "oauthService", descriptor: IOAuthService, make: () => oauthServiceInstance },
         ]
       : []),
     // Coding Plan 经 agent/configs 路由到 ultra 时，按需附带 ZCode OAuth JWT（对齐官方 _vt.readZCodeJwt）。
@@ -590,10 +601,12 @@ export async function createMobileServices(options: {
           apiRequest: (url, init) => officialApiClient.request(url, init),
         });
         if (hasNativeHttpBridge && credentialService) {
-          void reportStartPlanActivationEvents({
-            apiRequest: (url, init) => officialApiClient.request(url, init),
-            loadJwt: () => credentialService.load("zcodejwttoken"),
-          });
+          globalThis.setTimeout(() => {
+            void reportStartPlanActivationEvents({
+              apiRequest: (url, init) => officialApiClient.request(url, init),
+              loadJwt: () => credentialService.load("zcodejwttoken"),
+            });
+          }, 12_000);
         }
         return createCodingPlanSubscriptionService({
           apiClient: officialApiClient as never,
@@ -689,5 +702,8 @@ export async function createMobileServices(options: {
       })),
     sqliteEngine: sqliteEngine(),
     sessionStoreEngine: sessionStore?.engine() ?? null,
+    officialApiClient,
+    credentialService,
+    oauthService: oauthServiceInstance,
   };
 }

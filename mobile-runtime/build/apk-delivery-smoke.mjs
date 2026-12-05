@@ -19,5 +19,10 @@ try {
   writeFileSync(source, "rebuilt");
   publishApk({ apk: source, version: "0.8.1", downloadDir: downloads });
   assert.equal(readFileSync(delivered.target, "utf8"), "rebuilt");
+  const dev1 = publishApk({ apk: source, version: "1.0.0_dev1", downloadDir: downloads });
+  assert.ok(dev1.removed.includes("aZCode-0.8.1.apk"));
+  assert.ok(dev1.removed.includes("aZCode-0.9.0.apk"));
+  const dev2 = publishApk({ apk: source, version: "1.0.0_dev2", downloadDir: downloads });
+  assert.ok(dev2.removed.includes("aZCode-1.0.0_dev1.apk"));
   console.log("apk-delivery-smoke: PASS");
 } finally { rmSync(root, { recursive: true, force: true }); }

@@ -7,6 +7,7 @@ import {
   readPersistedWorkspaceSessionEntries,
   resolveRemoteWorkspaceSessionIdentity,
 } from "@/lib/remoteWorkspaceHistory.js";
+import { isDefaultConversationWorkspacePath } from "@/lib/workspacePurpose.js";
 import { logger } from "@/logger.js";
 import {
   isWorkspaceTab,
@@ -116,7 +117,9 @@ export function restorePersistedRemoteWorkspaceSessions({
         continue;
       }
 
-      const isConversationWorkspace = persistedEntry.workspacePath === conversationWorkspacePath;
+      const isConversationWorkspace =
+        persistedEntry.workspacePath === conversationWorkspacePath ||
+        isDefaultConversationWorkspacePath(persistedEntry.workspacePath);
       const workspacePurpose = isConversationWorkspace
         ? "conversation"
         : persistedEntry.workspacePurpose;

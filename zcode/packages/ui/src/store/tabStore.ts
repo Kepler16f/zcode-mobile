@@ -19,6 +19,7 @@ import {
   resolveExpandedWorkspacePaths,
   type WorkspaceExpansionState,
 } from "@/lib/workspaceExpansionPreference.js";
+import { isDefaultConversationWorkspacePath } from "@/lib/workspacePurpose.js";
 import { isSameWorkspaceTab } from "@/store/tabWorkspaceIdentity.js";
 
 export const SETTINGS_TAB_ID = "__settings__" satisfies TabId;
@@ -150,6 +151,11 @@ function createWorkspaceTab(
   workspacePath: string,
   options?: WorkspaceTabOptions,
 ): WorkspaceTabState {
+  const workspacePurpose: WorkspacePurpose | undefined =
+    options?.workspacePurpose === "conversation" ||
+    isDefaultConversationWorkspacePath(workspacePath)
+      ? "conversation"
+      : options?.workspacePurpose;
   return {
     id: createUuid(),
     kind: "workspace",
@@ -160,7 +166,7 @@ function createWorkspaceTab(
     remoteTarget: options?.remoteTarget,
     workspaceIdentity: options?.workspaceIdentity,
     localWorkspacePath: options?.localWorkspacePath,
-    workspacePurpose: options?.workspacePurpose,
+    workspacePurpose,
   };
 }
 
@@ -168,6 +174,12 @@ function mergeWorkspaceTabOptions(
   tab: WorkspaceTabState,
   options?: WorkspaceTabOptions,
 ): WorkspaceTabState {
+  const mergedPurpose: WorkspacePurpose | undefined =
+    options?.workspacePurpose === "conversation" ||
+    tab.workspacePurpose === "conversation" ||
+    isDefaultConversationWorkspacePath(tab.workspacePath)
+      ? "conversation"
+      : (options?.workspacePurpose ?? tab.workspacePurpose);
   return {
     ...tab,
     availability: options?.availability ?? tab.availability,
@@ -176,7 +188,7 @@ function mergeWorkspaceTabOptions(
     remoteHistoryId: options?.remoteHistoryId ?? tab.remoteHistoryId,
     workspaceIdentity: options?.workspaceIdentity ?? tab.workspaceIdentity,
     localWorkspacePath: options?.localWorkspacePath ?? tab.localWorkspacePath,
-    workspacePurpose: options?.workspacePurpose ?? tab.workspacePurpose,
+    workspacePurpose: mergedPurpose,
   };
 }
 

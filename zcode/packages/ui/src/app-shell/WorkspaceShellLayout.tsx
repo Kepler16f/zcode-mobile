@@ -1519,6 +1519,7 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
       <div
         ref={workspaceShellRef}
         data-workspace-shell="true"
+        data-zcode-sidebar-visible={isSidebarPanelVisible ? "1" : "0"}
         style={workspaceShellSplitStyle}
         className={cn(
           "relative flex h-full min-h-0 w-full overflow-hidden",
@@ -1543,6 +1544,7 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
             ref={sidebarContainerRef}
             className="h-full overflow-hidden select-none"
             aria-hidden={!isSidebarPanelVisible}
+            inert={!isSidebarPanelVisible}
           >
             <ScopedErrorBoundary
               scope="workspace-sidebar"
@@ -1747,6 +1749,7 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
                       {workspaceMainView === "automations" ? (
                         <main
                           id={AUTOMATIONS_TOAST_ANCHOR_ID}
+                          data-workspace-fullpage-main="true"
                           className="flex h-full min-h-0 flex-1 flex-col bg-background"
                         >
                           <AutomationsMainBreadcrumbFrame
@@ -1798,7 +1801,10 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
                           </AutomationsMainBreadcrumbFrame>
                         </main>
                       ) : workspaceMainView === "plugin-store" ? (
-                        <main className="flex h-full min-h-0 flex-1 flex-col bg-background">
+                        <main
+                          data-workspace-fullpage-main="true"
+                          className="flex h-full min-h-0 flex-1 flex-col bg-background"
+                        >
                           <AutomationsMainBreadcrumbFrame
                             isDesktop={Boolean(isDesktop)}
                             sectionLabel={intl.formatMessage({

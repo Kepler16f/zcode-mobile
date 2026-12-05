@@ -10,13 +10,19 @@ const presentation = {
 
 export function ProviderStatusIndicator({
   provider,
+  startPlanAvailable = false,
 }: {
   provider?: Pick<ProviderSettingsFormProvider, "enabled" | "executable"> | null;
+  startPlanAvailable?: boolean;
 }) {
   const { intl } = useZCodeIntl();
   // 只做展示映射，不能在 UI 再检查 Key、权益或模型成员。
   const status =
-    provider?.enabled === false ? "disabled" : provider?.executable ? "ready" : "unavailable";
+    provider?.enabled === false
+      ? "disabled"
+      : provider?.executable || startPlanAvailable
+        ? "ready"
+        : "unavailable";
   const { label, color } = presentation[status];
   return (
     <CircleIcon

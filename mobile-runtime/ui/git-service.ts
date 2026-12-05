@@ -1,11 +1,13 @@
 import type { GitBranchComparison, GitFileChange, GitGenerateCommitMessageResult, GitPushResult, GitRepositorySummary } from "@zcode/shared";
 import type { IGitService } from "@zcode/services/deep/git/git.js";
+import * as baseVfs from "../compat/vfs.mjs";
 import { createGitFs } from "../compat/git-fs-adapter.mjs";
+import { yieldToInput } from "./yield-to-input.js";
 import { loadGit, pushGitBranch } from "./git-tool.js";
 import { loadCoreFromAsset } from "./tool-engine.js";
 import { mobileGitDiff } from "./git-diff.js";
 import { gitRelativePath, scopedGitFs } from "./git-path.js";
-import { localWorkspacePath } from "../compat/workspace-aliases.mjs";
+import { canonicalWorkspacePath, refreshWorkspaceAliases } from "../compat/workspace-aliases.mjs";
 import { compareTrees, scanGitStates, readGitVersion, sameGitVersion, stageGitPaths, type GitFileState } from "./git-state.js";
 
 // 面板与 Agent 读取同一份 core VFS；SAF 的镜像尚无跨调用事务锁，不能伪装成完整面板。
@@ -13,25 +15,55 @@ type GitApi = Record<"readObject" | "getConfig" | "walk" | "TREE" | "STAGE" | "W
   "currentBranch" | "log" | "listBranches" | "resolveRef" | "readCommit" | "checkout" | "branch" | "deleteBranch" |
   "add" | "remove" | "resetIndex" | "commit" | "push" | "listRemotes" | "setConfig", (...args: any[]) => any>;
 type GitContext = { git: GitApi; fs: any; dir: string; isRepository: boolean };
+
+function hasLocalGitDir(dir: string): boolean {
+  try {
+    return baseVfs.existsSync(`${dir}/.git`);
+  } catch {
+    return false;
+  }
+}
+
 export function createMobileGitService(options: { load?: (workspacePath: string) => Promise<GitContext | null> } = {}): IGitService {
-  const load = options.load ?? (async (dir: string): Promise<GitContext | null> => {
-    dir = localWorkspacePath(dir);
+  const loadFull = async (dir: string): Promise<GitContext | null> => {
+    if (dir.startsWith("/mnt/")) refreshWorkspaceAliases();
+    dir = canonicalWorkspacePath(dir);
     if (dir === "/mnt" || dir.startsWith("/mnt/")) return null;
+    await yieldToInput();
     const core = await loadCoreFromAsset();
     if (!core) return null;
+    await yieldToInput();
     const vfs = core.vfs as typeof core.vfs & { existsSync(path: string): boolean };
     const git = await loadGit() as unknown as GitApi;
     return { git, fs: createGitFs(vfs), dir, isRepository: vfs.existsSync(`${dir}/.git`) };
+  };
+  const load = options.load ?? (async (dir: string): Promise<GitContext | null> => {
+    if (dir.startsWith("/mnt/")) refreshWorkspaceAliases();
+    dir = canonicalWorkspacePath(dir);
+    if (dir === "/mnt" || dir.startsWith("/mnt/")) return null;
+    // 启动快速路径：非 Git 工作区绝不触发 zcode-core.mobile.js (2.3MB) 与 isomorphic-git (261KB)
+    // 的动态加载与求值，否则首屏后主线程会被长任务占满导致侧栏十几秒无响应。
+    if (!hasLocalGitDir(dir)) {
+      return { git: null as unknown as GitApi, fs: null, dir, isRepository: false };
+    }
+    return loadFull(dir);
   });
   const unavailable = () => new Error("此 Git 面板操作在移动端尚不可用，可使用 Agent 的 Git 工具");
   async function safeLoad(workspacePath: string): Promise<GitContext | null> {
     const ctx = await load(workspacePath);
-    return ctx ? { ...ctx, fs: scopedGitFs(ctx.fs, ctx.dir) } : null;
+    if (!ctx) return null;
+    return ctx.fs ? { ...ctx, fs: scopedGitFs(ctx.fs, ctx.dir) } : ctx;
   }
   async function context(workspacePath: string, requireRepository = true): Promise<GitContext> {
     const ctx = await safeLoad(workspacePath);
     if (!ctx) throw new Error("此工作区的 Git 面板暂不可用；请使用本地文件夹");
     if (requireRepository && !ctx.isRepository) throw new Error("当前工作区不是 Git 仓库");
+    if (!ctx.git && !options.load) {
+      const full = await loadFull(workspacePath);
+      if (!full) throw new Error("此工作区的 Git 面板暂不可用；请使用本地文件夹");
+      if (requireRepository && !full.isRepository) throw new Error("当前工作区不是 Git 仓库");
+      return { ...full, fs: scopedGitFs(full.fs, full.dir) };
+    }
     return ctx;
   }
   function relative(dir: string, input: string): string {

@@ -19,9 +19,11 @@
           saved = "zai-dark";
         }
         var prefersDark;
-        try { prefersDark = window.zcodeUi && typeof window.zcodeUi.systemDark === "function"
-          ? window.zcodeUi.systemDark()
-          : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches); } catch (e) { prefersDark = true; }
+        if (saved === "system") {
+          try { prefersDark = window.zcodeUi && typeof window.zcodeUi.systemDark === "function"
+            ? window.zcodeUi.systemDark()
+            : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches); } catch (e) { prefersDark = true; }
+        }
         var resolved = saved === "system" ? (prefersDark ? "dark" : "light") : saved;
         // 归一化与上游 useTheme.normalizeThemePreference 同一张表：dark/light 收敛到 zai-* 两套配色。
         if (resolved === "dark") resolved = "zai-dark";
@@ -56,6 +58,7 @@
       @keyframes boot-breathe { 0%, 100% { opacity: .25; transform: scale(.75); } 50% { opacity: 1; transform: scale(1); } }
       .boot-title { color: #d4d4d4; font-size: 14px; letter-spacing: .02em; }
       .boot-step { min-height: 1.6em; font-size: 12px; opacity: .75; text-align: center; }
+      #boot-retry { padding: .5em 1em; border: 1px solid currentColor; border-radius: .5em; }
       .boot-bar { width: 148px; height: 2px; border-radius: 2px; background: rgba(255,255,255,.12); overflow: hidden; }
       .boot-bar > i { display: block; width: 40%; height: 100%; border-radius: 2px; background: rgba(255,255,255,.45);
         animation: boot-slide 1.6s ease-in-out infinite; }
@@ -78,6 +81,7 @@
         <div class="boot-title">aZCode</div>
         <div class="boot-step" id="boot-step">正在启动…</div>
         <div class="boot-bar" aria-hidden="true"><i></i></div>
+        <button id="boot-retry" type="button" hidden>重新启动</button>
       </div>
     </div>
     <script type="module" src="./entry.js">
@@ -87,9 +91,18 @@
       // 把错误写进 #booting，装机后才回收得到"白屏"到底白在哪一步。
       // 用 capture 而不是 bubble：子 chunk 拉取失败（404、 MIME 不对）的 error 事件在
       // script 元素上触发、不冒泡，只在 window 冒泡阶段监听的话恰好漏掉最常见的一种失败。
+      const retry = document.getElementById("boot-retry");
+      retry.addEventListener("click", () => location.reload());
+      // 时间线只控制是否提供重试入口，主界面仍须等到真实提交和绘制。
+      setTimeout(() => {
+        if (retry.isConnected) retry.hidden = false;
+      }, 8000);
       function report(text) {
-        const el = document.getElementById("booting");
-        if (el && !document.getElementById("root")?.childElementCount) el.textContent = text;
+        const step = document.getElementById("boot-step");
+        if (step && !document.getElementById("root")?.childElementCount) {
+          step.textContent = text;
+          retry.hidden = false;
+        }
       }
       window.addEventListener("error", (e) => {
         report("启动失败：" + (e.message || String(e.error)) + "\n" + (e.filename || "") + ":" + (e.lineno || "") +

@@ -34,6 +34,9 @@ import javax.crypto.spec.GCMParameterSpec
  */
 class CredentialBridge(private val context: Context) {
 
+    @Volatile
+    private var cachedSecretKey: SecretKey? = null
+
     @JavascriptInterface
     fun name(): String = ENGINE
 
@@ -62,6 +65,7 @@ class CredentialBridge(private val context: Context) {
                 else -> fail("bad_request", "未知 op: ${req.optString("op")}")
             }
         } catch (e: Exception) {
+            cachedSecretKey = null
             // Keystore 侧的异常种类很杂（KeyPermanentlyInvalidatedException、ProviderException…），
             // 一律如实报出来：静默当成"没有凭据"会让用户明明登录过却被判未登录，且再也查不到原因。
             fail("bridge_error", "${e.javaClass.simpleName}: ${e.message}")
@@ -82,9 +86,17 @@ class CredentialBridge(private val context: Context) {
             val plain = cipher.doFinal(stored.copyOfRange(IV_BYTES, stored.size))
             JSONObject().put("ok", true).put("value", String(plain, Charsets.UTF_8)).toString()
         } catch (e: BadPaddingException) {
-            // AEAD tag 不对 = 要么文件被改过，要么 Keystore 密钥已经换掉（卸载重装/恢复出厂之外的场景）。
-            // 交给上层按"凭据解密失败"清理会话，措辞要和 shared/src/oauth.ts:16 的前缀一致。
-            fail(DECRYPT_FAILED, "凭据解密失败：$key 的 AEAD 校验没通过")
+            // 若缓存的 SecretKey 句柄失效，清缓存重取 Keystore 后再尝试一次解密。
+            cachedSecretKey = null
+            try {
+                val cipher = cipher(Cipher.DECRYPT_MODE, key, stored.copyOfRange(0, IV_BYTES))
+                val plain = cipher.doFinal(stored.copyOfRange(IV_BYTES, stored.size))
+                JSONObject().put("ok", true).put("value", String(plain, Charsets.UTF_8)).toString()
+            } catch (_: BadPaddingException) {
+                // AEAD tag 不对 = 要么文件被改过，要么 Keystore 密钥已经换掉（卸载重装/恢复出厂之外的场景）。
+                // 交给上层按"凭据解密失败"清理会话，措辞要和 shared/src/oauth.ts:16 的前缀一致。
+                fail(DECRYPT_FAILED, "凭据解密失败：$key 的 AEAD 校验没通过")
+            }
         }
     }
 
@@ -124,8 +136,12 @@ class CredentialBridge(private val context: Context) {
     // key，两个线程同时发现"密钥还不存在"就会各生成一把，先写的那批凭据从此解不开。
     @Synchronized
     private fun secretKey(): SecretKey {
+        cachedSecretKey?.let { return it }
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        (ks.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        (ks.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.let {
+            cachedSecretKey = it.secretKey
+            return it.secretKey
+        }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         generator.init(
             KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
@@ -138,7 +154,7 @@ class CredentialBridge(private val context: Context) {
                 .setRandomizedEncryptionRequired(true)
                 .build(),
         )
-        return generator.generateKey()
+        return generator.generateKey().also { cachedSecretKey = it }
     }
 
     private fun storeDir(): File = File(context.noBackupFilesDir, "credentials")

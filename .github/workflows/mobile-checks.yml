@@ -98,6 +98,7 @@ jobs:
           node mobile-runtime/build/pending-badge-smoke.mjs
           node mobile-runtime/build/saf-writethrough-smoke.mjs
           node mobile-runtime/build/mcp-runtime-smoke.mjs
+          node mobile-runtime/build/remote-control-smoke.mjs
           cd zcode
           node --import tsx --test packages/services/test/mobileOAuthRecovery.test.ts
       - name: Android activity regression and APK

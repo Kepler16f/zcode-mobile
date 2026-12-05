@@ -23,6 +23,7 @@ import { fetchZCodeBuiltinRemoteRelease } from "@zcode/services/deep/model-provi
 // 不能赋给 RefreshableProviderSource<AccountProviderConfigSnapshot>"。
 import type { ProviderRuntimeDependencies } from "@zcode/services/deep/model-provider/providerRuntime.js";
 import { getAppConfigDir } from "@zcode/services/deep/paths.js";
+import { yieldToInput } from "./agent.js";
 import { officialCompatibilityVersion } from "./server-compat.js";
 
 // 随包基线：构建时把仓库里的 config/provider/zcode-builtin.json 嵌进来，
@@ -64,6 +65,9 @@ export async function createMobileProviderRuntime(options: {
     environmentConfigRoot: appConfigDir,
     content: bundledZCodeBuiltinProviderConfig(),
   });
+  const bootAt = Date.now();
+  const REMOTE_BUILTIN_WARMUP_DELAY_MS = 25_000;
+  let manualRefreshDepth = 0;
   const configRuntime = createProviderConfigRuntime({
     zcodeBuiltinFilePath,
     watch: false,
@@ -75,14 +79,16 @@ export async function createMobileProviderRuntime(options: {
           zcodeBuiltinRemote: {
             controlFilePath: join(appConfigDir, "zcode-builtin-remote-control.json"),
             resolveEndpointKey: () => buildRuntimeZCodeEndpointUrls({}).origin,
-            fetchRelease: (endpointOrigin, signal) =>
-              fetchZCodeBuiltinRemoteRelease({
+            fetchRelease: async (endpointOrigin, signal) => {
+              await yieldToInput();
+              return fetchZCodeBuiltinRemoteRelease({
                 apiClient: options.remoteApiClient!,
                 endpointOrigin,
                 appVersion: officialCompatibilityVersion(),
                 platform: "linux-arm64",
                 signal,
-              }),
+              });
+            },
           },
           onZCodeBuiltinRefreshError: (err) => {
             options.onDiagnostic?.(
@@ -92,13 +98,53 @@ export async function createMobileProviderRuntime(options: {
         }
       : {}),
   });
+  // 冷启动已内置完整基线配置：前 25s 内的非手动 refreshZCodeBuiltin 直接快速跳过（不阻塞
+  // providerSettings.refresh / Root 启动门禁，也不在首屏窗口里跑 256KB JSON + 全量 Zod 校验），
+  // 并在 25s 后主线程空闲时静默触发一次远端热更新。
+  if (options.remoteApiClient) {
+    const origRefreshBuiltin = configRuntime.refreshZCodeBuiltin.bind(configRuntime);
+    let deferredBuiltinScheduled = false;
+    let deferredBuiltinTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleDeferredBuiltinRefresh = () => {
+      if (deferredBuiltinScheduled) return;
+      deferredBuiltinScheduled = true;
+      const delay = Math.max(1000, REMOTE_BUILTIN_WARMUP_DELAY_MS - (Date.now() - bootAt));
+      deferredBuiltinTimer = globalThis.setTimeout(() => {
+        deferredBuiltinTimer = null;
+        const run = () => {
+          void origRefreshBuiltin().catch(() => {});
+        };
+        const ric = (globalThis as { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => void })
+          .requestIdleCallback;
+        if (typeof ric === "function") ric(run, { timeout: 5000 });
+        else run();
+      }, delay);
+      const unref = (deferredBuiltinTimer as unknown as { unref?: () => void })?.unref;
+      if (typeof unref === "function") unref.call(deferredBuiltinTimer);
+    };
+    configRuntime.refreshZCodeBuiltin = (refreshOptions) => {
+      if (manualRefreshDepth === 0 && Date.now() - bootAt < REMOTE_BUILTIN_WARMUP_DELAY_MS) {
+        scheduleDeferredBuiltinRefresh();
+        return Promise.resolve("skipped");
+      }
+      return origRefreshBuiltin(refreshOptions);
+    };
+    const origDispose = configRuntime.dispose.bind(configRuntime);
+    configRuntime.dispose = () => {
+      if (deferredBuiltinTimer !== null) {
+        globalThis.clearTimeout(deferredBuiltinTimer);
+        deferredBuiltinTimer = null;
+      }
+      origDispose();
+    };
+  }
   const account = options.buildAccountSource?.(configRuntime.configService);
   // 模型选择的"默认模型"配置源原来由 createProviderRuntime 内部顺手建；这里改用
   // createProviderRuntimeFromConfigRuntime 手动装配，就得把它补回来，否则默认模型会丢。
   const modelSelectionConfiguredDefaultSource = new NodeModelSelectionConfigRepository({
     personalRepository: configRuntime.personalRepository,
   });
-  return createProviderRuntimeFromConfigRuntime({
+  const runtime = createProviderRuntimeFromConfigRuntime({
     configRuntime,
     ...(account ? { accountSource: account.accountSource } : {}),
     ...(options.testConnectivity ? { testConnectivity: options.testConnectivity } : {}),
@@ -106,4 +152,38 @@ export async function createMobileProviderRuntime(options: {
     disposeModelSelectionConfiguredDefaultSource: () =>
       modelSelectionConfiguredDefaultSource.dispose(),
   });
+  // 启动窗口 Root 与 useRootOAuthEffects 会连续触发多次 providerSettings.refresh，
+  // 合并同飞请求并短窗口去重 "root-provider-state-refresh"，避免主线程重复跑全量 Zod 校验。
+  const origRefresh = runtime.providerSettings.refresh.bind(runtime.providerSettings);
+  let inflightRefresh: Promise<Awaited<ReturnType<typeof origRefresh>>> | null = null;
+  let lastRefreshResult: Awaited<ReturnType<typeof origRefresh>> | null = null;
+  let lastRefreshAt = 0;
+  runtime.providerSettings.refresh = async (reason?: string) => {
+    const isManual = reason === "manual-refresh";
+    if (!isManual && inflightRefresh) return inflightRefresh;
+    if (
+      !isManual &&
+      lastRefreshResult !== null &&
+      Date.now() - lastRefreshAt < 4000
+    ) {
+      return lastRefreshResult;
+    }
+    const p = (async () => {
+      await yieldToInput();
+      if (isManual) manualRefreshDepth += 1;
+      try {
+        const res = await origRefresh(reason ?? "manual-refresh");
+        lastRefreshResult = res;
+        lastRefreshAt = Date.now();
+        return res;
+      } finally {
+        if (isManual) manualRefreshDepth = Math.max(0, manualRefreshDepth - 1);
+      }
+    })().finally(() => {
+      if (inflightRefresh === p) inflightRefresh = null;
+    });
+    inflightRefresh = p;
+    return p;
+  };
+  return runtime;
 }

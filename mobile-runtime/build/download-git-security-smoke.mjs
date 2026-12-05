@@ -99,3 +99,49 @@ try { await tool.handler({action:"clone", url:"https://audit.invalid/other.git",
 catch (error) { check(String(error).includes("已有") || String(error).includes("已存在"), `已有仓库错误不明确：${error}`); }
 check(JSON.stringify(await git.listRemotes({fs, dir: target})) === JSON.stringify(beforeRemotes), "已有远端被覆盖");
 console.log("PASS Git：附着默认分支、保留工作树、保护已有仓库");
+
+// 验证附着后 `.git/index` 同步与后续 pull 写文件（不再出现全量暂存删除 + pull 冲突）：
+const syncTarget = path.join(tmp, "sync-target");
+fs.mkdirSync(syncTarget);
+fs.writeFileSync(path.join(source, "clean.txt"), "v1\n");
+gitCmd(["-C", source, "add", "clean.txt"]);
+gitCmd(["-C", source, "-c", "user.name=Audit", "-c", "user.email=audit@example.invalid", "commit", "-m", "with-clean"]);
+fs.writeFileSync(path.join(syncTarget, "clean.txt"), "v1\n");
+fs.writeFileSync(path.join(syncTarget, "README.md"), "local edits\n");
+const syncTool = makeGitTool(syncTarget.replaceAll("\\", "/"), fs);
+await syncTool.handler({ action: "clone", url: "https://audit.invalid/repo.git", dir: "." });
+const attachStatus = await syncTool.handler({ action: "status" });
+check(!attachStatus.includes("暂存删除"), `附着后不应把已知文件标成暂存删除：${attachStatus}`);
+check(!attachStatus.includes("clean.txt"), `字节一致的文件应干净未改：${attachStatus}`);
+check(attachStatus.includes("README.md") && attachStatus.includes("未暂存修改"), `本地修改文件应标为未暂存修改：${attachStatus}`);
+// 远端更新 clean.txt，pull 必须真 fetch 并把新内容写入工作树：
+fs.writeFileSync(path.join(source, "clean.txt"), "v2\n");
+fs.writeFileSync(path.join(source, "added.txt"), "new-file\n");
+gitCmd(["-C", source, "add", "clean.txt", "added.txt"]);
+gitCmd(["-C", source, "-c", "user.name=Audit", "-c", "user.email=audit@example.invalid", "commit", "-m", "v2"]);
+await syncTool.handler({ action: "pull" });
+check(fs.readFileSync(path.join(syncTarget, "clean.txt"), "utf8") === "v2\n", "pull 未更新工作区 clean.txt");
+check(fs.readFileSync(path.join(syncTarget, "added.txt"), "utf8") === "new-file\n", "pull 未写入新增文件 added.txt");
+
+// 验证「无 .git/index 的手动对齐仓库」在 pull 时能自动补齐索引并写入远端更新：
+fs.rmSync(path.join(syncTarget, ".git/index"), { force: true });
+fs.writeFileSync(path.join(source, "added.txt"), "v3-after-manual\n");
+gitCmd(["-C", source, "add", "added.txt"]);
+gitCmd(["-C", source, "-c", "user.name=Audit", "-c", "user.email=audit@example.invalid", "commit", "-m", "v3"]);
+await syncTool.handler({ action: "pull" });
+check(fs.readFileSync(path.join(syncTarget, "added.txt"), "utf8") === "v3-after-manual\n", "缺失 .git/index 时 pull 未修复并写入文件");
+
+// 验证空目录 attach-clone（dir="."）真实检出工作树，以及 init + remote + pull 在未出生分支上可用：
+const emptyTarget = path.join(tmp, "empty-target");
+fs.mkdirSync(emptyTarget);
+await makeGitTool(emptyTarget.replaceAll("\\", "/"), fs).handler({ action: "clone", url: "https://audit.invalid/repo.git", dir: "." });
+check(fs.readFileSync(path.join(emptyTarget, "added.txt"), "utf8") === "v3-after-manual\n", "空目录 clone 到 '.' 未检出工作树文件");
+
+const unbornTarget = path.join(tmp, "unborn-target");
+fs.mkdirSync(unbornTarget);
+const unbornTool = makeGitTool(unbornTarget.replaceAll("\\", "/"), fs);
+await unbornTool.handler({ action: "init" });
+await unbornTool.handler({ action: "remote", url: "https://audit.invalid/repo.git" });
+await unbornTool.handler({ action: "pull" });
+check(fs.readFileSync(path.join(unbornTarget, "added.txt"), "utf8") === "v3-after-manual\n", "未出生分支 pull 未写入远端文件");
+console.log("PASS Git：附着索引对齐、空目录检出、无索引恢复与未出生分支 pull 写入");

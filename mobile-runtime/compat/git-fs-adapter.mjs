@@ -43,6 +43,16 @@ export function createGitFs(vfsImpl) {
     async unlink(path) {
       vfsImpl.unlinkSync(path);
     },
+    async rm(path, opts) {
+      const o = normalizeOpts(opts);
+      vfsImpl.rmSync(path, { recursive: Boolean(o.recursive), force: Boolean(o.force) });
+    },
+    async rename(from, to) {
+      vfsImpl.renameSync(from, to);
+    },
+    async chmod() {
+      // Android 应用沙箱与 VFS 无 POSIX chmod 位；保持异步 no-op，避免 isomorphic-git 报缺方法。
+    },
     async readdir(path) {
       // isomorphic-git 只要名字列表（自己会对每项 lstat）；withFileTypes 形态也接，仍回名字。
       return vfsImpl.readdirSync(path);

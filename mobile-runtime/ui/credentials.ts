@@ -65,23 +65,40 @@ function decryptError(reason: string): Error {
 }
 
 export function createMobileCredentialService(): ICredentialService {
+  // 写穿内存缓存：冷启动期 OAuth/Account/Subscription 会连续几十次读取同一组 key，
+  // 命中缓存避免在 UI 线程重复走同步 JNI + AndroidKeyStore AES 解密。
+  const cache = new Map<string, string | null>();
   return {
     async load(key) {
-      const res = call("load", key);
+      if (cache.has(key)) {
+        return cache.get(key) ?? null;
+      }
+      let res: BridgeReply;
+      try {
+        res = call("load", key);
+      } catch (err) {
+        cache.delete(key);
+        throw err;
+      }
       if (!res.ok) {
+        cache.delete(key);
         if (res.code === DECRYPT_FAILED) throw decryptError(String(res.error ?? key));
         throw new Error(`凭据读取失败(${key}): ${res.error ?? res.code ?? "unknown"}`);
       }
       // Kotlin 侧"没有这条凭据"回的是 value: null（JSONObject.NULL），不是缺字段。
-      return res.value == null ? null : String(res.value);
+      const value = res.value == null ? null : String(res.value);
+      cache.set(key, value);
+      return value;
     },
     async save(key, value) {
       const res = call("save", key, value);
       if (!res.ok) throw new Error(`凭据写入失败(${key}): ${res.error ?? res.code ?? "unknown"}`);
+      cache.set(key, value);
     },
     async delete(key) {
       const res = call("remove", key);
       if (!res.ok) throw new Error(`凭据删除失败(${key}): ${res.error ?? res.code ?? "unknown"}`);
+      cache.set(key, null);
     },
   };
 }

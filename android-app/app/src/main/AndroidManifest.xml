@@ -3,6 +3,9 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 内置二维码扫描（远程控制桌面）：用户点「扫一扫」时按运行时权限申请；不授相机权限也可从相册选图识别。 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
     <!-- 全部文件管理权限（0.7.3，用户点名"申请对全部文件的管理权限"）：
          Android 11+ 的 MANAGE_EXTERNAL_STORAGE，授予后 FsBridge 才放行 /ext 前缀
          （= 外部存储公共目录树 /sdcard）。权限本身由用户在系统设置页手动授予
@@ -71,6 +74,20 @@
              模型 open() 时从主界面之上弹出，用户看完点返回回主界面，状态留在 BrowserBridge。 -->
         <activity
             android:name=".BrowserActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode|density|smallestScreenSize"
+            android:exported="false" />
+
+        <!-- 官方远程控制桌面隔离容器（方案 A）：独立 WebView，零本机敏感桥，仅承载 https://zcode.z.ai/remote/... -->
+        <activity
+            android:name=".RemoteControlActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode|density|smallestScreenSize"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- 轻量 Camera2 + ZXing 二维码扫描页（含相册识图）。 -->
+        <activity
+            android:name=".QrScanActivity"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode|density|smallestScreenSize"
             android:exported="false" />
 

@@ -3,6 +3,7 @@ package cn.zcode.mobile
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -24,6 +25,7 @@ import java.io.ByteArrayInputStream
 
 class MainActivity : Activity() {
 
+    private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
     private lateinit var pageSwitch: TextView
     private var execBridge: ExecBridge? = null
@@ -47,6 +49,8 @@ class MainActivity : Activity() {
     private val notificationBridge by lazy { NotificationBridge(applicationContext) { this } }
     // 内置浏览器与安全验证小浮窗桥：验证码在当前 Activity 之上弹出轻量无感优先小窗口，不整屏跳页。
     private val browserBridge by lazy { BrowserBridge(applicationContext) { this } }
+    // 远程控制桌面桥（方案 A）：独立隔离容器打开官方 https://zcode.z.ai/remote/... + 轻量内置扫码页。
+    private val remoteControlBridge by lazy { RemoteControlBridge(this) { if (::webView.isInitialized) webView else null } }
 
     // ES module 在 file:// 下会被 CORS 拒绝，因此用 https://appassets 虚拟域加载 assets。
     // lazy：onCreate 与 onRenderProcessGone 的重建路径共用同一份 handler。
@@ -104,6 +108,7 @@ class MainActivity : Activity() {
                 bottomMargin = dp(8)
             })
         }
+        rootContainer = root
         setContentView(root)
         // 沉浸 insets（0.3.8 起按用户要求走安卓原生接口）：监听挂在内容根上，
         // **原生直接给 WebView 容器 setPadding** —— 留边不再经过 JS，也就不存在
@@ -296,6 +301,8 @@ class MainActivity : Activity() {
             // 通知面（0.11.1）：权限、常驻通知、出错提醒。与 JS 侧
             // mobile-runtime/ui/app-notify.ts 的四个方法逐字对齐。
             addJavascriptInterface(notificationBridge, "zcodeNotify")
+            // 远程控制桌面桥（方案 A）：独立隔离容器打开官方远控页 + 轻量内置二维码扫描。
+            addJavascriptInterface(remoteControlBridge, "zcodeRemoteControl")
             val targetWebView = this
             val emitter: (String) -> Unit = { script ->
                 runOnUiThread {
@@ -343,15 +350,26 @@ class MainActivity : Activity() {
         execBridge?.cancelAll()
         gitHttpBridge?.cancelAll()
         modelHttpBridge?.cancelAll()
+        remoteControlBridge.closeAllSockets()
         parent.removeView(stale)
         stale.destroy()
         webView = buildWebView()
         // index 0：WebView 在自检小牌（后 add 的）下面，与 onCreate 的装配次序一致。
         parent.addView(webView, 0, matchParent())
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R && ::rootContainer.isInitialized) {
+            rootContainer.requestApplyInsets()
+        }
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
             installGestureExclusionBand()
         }
         webView.loadUrl(url)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R && ::rootContainer.isInitialized) {
+            rootContainer.requestApplyInsets()
+        }
     }
 
     /**
@@ -432,12 +450,23 @@ class MainActivity : Activity() {
             )
             val ime = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom
             val bottom = maxOf(bars.bottom, ime)
-            // 安卓原生的 edge-to-edge 留边：内容（页面）从 padding 里开始画，状态栏/刘海/导航条
-            // 底下的那条带显示的是 WebView 自己的背景色（applyChrome 把它刷成当前主题色）。
-            // 这条路不经过 JS —— 0.3.7 装机"状态栏还是遮挡"里 JS 垫边被旧缓存/时序顶掉的失效面整个消掉。
-            // clipToPadding=false：键盘收起动画那一帧不被新 padding 裁出跳变。
+            // Chromium WebView 会忽略 View.setPadding() 对 HTML 视口的偏移（导致顶部内容仍顶入状态栏/
+            // 多窗口控制点区域）。改为直接更新 WebView 的 LayoutParams.margins，由容器实际收缩 WebView
+            // 边界到安全区与键盘上方；外露的状态栏/导航栏底带由 decorView 随主题着色（UIChromeBridge）。
             if (::webView.isInitialized) {
-                webView.setPadding(bars.left, bars.top, bars.right, bottom)
+                if (webView.paddingLeft != 0 || webView.paddingTop != 0 || webView.paddingRight != 0 || webView.paddingBottom != 0) {
+                    webView.setPadding(0, 0, 0, 0)
+                }
+                val lp = webView.layoutParams as? FrameLayout.LayoutParams
+                if (lp != null &&
+                    (lp.leftMargin != bars.left ||
+                        lp.topMargin != bars.top ||
+                        lp.rightMargin != bars.right ||
+                        lp.bottomMargin != bottom)
+                ) {
+                    lp.setMargins(bars.left, bars.top, bars.right, bottom)
+                    webView.layoutParams = lp
+                }
             }
             // JS 侧读数保留（CSS 变量 + 自检 M9）：垫边不再归它管，只报"通道活着"。
             uiChrome.pushInsets(bars.top, bars.right, bottom, bars.left)
@@ -466,6 +495,7 @@ class MainActivity : Activity() {
             AsyncBridgeJobs.detachEmitter(it)
             jobEmitter = null
         }
+        remoteControlBridge.closeAllSockets()
         super.onDestroy()
     }
 
@@ -475,6 +505,8 @@ class MainActivity : Activity() {
         if (fileChooser.handleResult(requestCode, resultCode, data)) return
         // 工作区目录选择同理：接不住的那一半是"选完文件夹回来，UI 里没有任何反应"。
         if (workspaceBridge.handleResult(requestCode, resultCode, data)) return
+        // 远程控制桌面二维码扫描结果回传到 __zcodeRemoteQrScanned。
+        if (remoteControlBridge.handleResult(requestCode, resultCode, data)) return
     }
 
     /**
@@ -533,7 +565,7 @@ class MainActivity : Activity() {
         }
         if (uiChrome.drawerOpen && ::webView.isInitialized) {
             webView.evaluateJavascript(
-                "(document.querySelector('[data-testid=\"mobile-side-pane-scrim\"]') || document.querySelector('[data-testid=\"web-sidebar-toggle\"]'))?.click()",
+                "window.__zcodeDismissDrawer ? window.__zcodeDismissDrawer() : (document.querySelector('[data-testid=\"mobile-side-pane-scrim\"]') || document.querySelector('[data-testid=\"web-sidebar-toggle\"]'))?.click()",
                 null,
             )
             return

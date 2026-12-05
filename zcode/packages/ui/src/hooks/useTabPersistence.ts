@@ -9,6 +9,7 @@ import { useState } from "react";
 import type { AppSettings } from "@zcode/shared";
 import type { ISettingService } from "@zcode/services";
 import { readPersistedWorkspaceSessionEntries } from "@/lib/remoteWorkspaceHistory.js";
+import { isDefaultConversationWorkspacePath } from "@/lib/workspacePurpose.js";
 import { useTabStoreApi } from "../store/TabStoreProvider.js";
 import { isWorkspaceTab, type TabStoreState } from "../store/tabStore.js";
 import { logger } from "../logger.js";
@@ -68,6 +69,7 @@ function getRecentProjectPathsFromSettings(
     .flatMap((entry) =>
       entry.kind === "local" &&
       entry.workspacePurpose !== "conversation" &&
+      !isDefaultConversationWorkspacePath(entry.workspacePath) &&
       !excludedPathSet.has(entry.workspacePath)
         ? [entry.workspacePath]
         : [],
@@ -81,7 +83,7 @@ function buildRestoredRecentProjectPaths(
 ): string[] {
   const excludedPathSet = new Set(excludedPaths);
   const existingRecent = (settings.recentProjects ?? []).filter(
-    (path) => !excludedPathSet.has(path),
+    (path) => !excludedPathSet.has(path) && !isDefaultConversationWorkspacePath(path),
   );
   const restoredProjects = getRecentProjectPathsFromSettings(settings, excludedPaths);
   return [...new Set([...existingRecent, ...restoredProjects])].slice(0, 10);

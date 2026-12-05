@@ -35,14 +35,20 @@ function focusedWantsLift(): boolean {
 }
 
 function keyboardCssPx(): number {
-  const dpr = globalThis.devicePixelRatio || 1;
-  const insetPx = Math.round((Number(currentInsets().bottom ?? 0) || 0) / dpr);
-  let vvPx = 0;
   const vv = globalThis.visualViewport;
+  let vvPx = 0;
   if (vv) {
     const layout = doc()?.documentElement?.clientHeight || globalThis.innerHeight || 0;
     vvPx = Math.round(layout - vv.height);
   }
+  // 原生 Android 11+ 容器已直接通过 WebView LayoutParams.bottomMargin = max(navBar, ime)
+  // 收缩 WebView 实际高度，避免在此叠加 currentInsets().bottom 造成双重抬高。
+  // 仅在无原生桥或 visualViewport 被压缩且宿主未收缩视口时补齐差值。
+  const hasNativeInsetsMargin = Boolean((globalThis as { zcodeUi?: unknown }).zcodeUi);
+  const dpr = globalThis.devicePixelRatio || 1;
+  const insetPx = hasNativeInsetsMargin
+    ? 0
+    : Math.round((Number(currentInsets().bottom ?? 0) || 0) / dpr);
   const k = Math.max(insetPx, vvPx);
   return k > 8 ? k : 0;
 }
