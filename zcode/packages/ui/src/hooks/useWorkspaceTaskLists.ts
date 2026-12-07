@@ -199,6 +199,7 @@ export function useWorkspaceTaskLists(params: {
   sortBy: "created" | "updated";
   visibleLimitByWorkspaceKey: Readonly<Record<string, number>>;
   defaultVisibleLimit: number;
+  isRemoteDesktopMode?: boolean;
 }) {
   const baseServices = useBaseWorkspaceServices();
   const sessionsById = useRemoteWorkspaceSessionStore((state) => state.sessionsById);
@@ -341,14 +342,20 @@ export function useWorkspaceTaskLists(params: {
     >();
 
     for (const config of queryConfigs) {
-      const resolvedServices = resolveWorkspaceServices(
-        {
-          ...config.scope,
-          remoteSessionId: config.remoteSessionId,
-        },
-        baseServices,
-        serviceResolverState,
-      );
+      const resolvedServices = params.isRemoteDesktopMode
+        ? {
+            services: baseServices,
+            remoteSessionId: undefined,
+            isRemoteWorkspace: false,
+          }
+        : resolveWorkspaceServices(
+            {
+              ...config.scope,
+              remoteSessionId: config.remoteSessionId,
+            },
+            baseServices,
+            serviceResolverState,
+          );
       if (!resolvedServices) {
         continue;
       }
@@ -370,7 +377,7 @@ export function useWorkspaceTaskLists(params: {
         services: shard.services,
         configs: shard.configs,
       }));
-  }, [baseServices, queryConfigs, serviceResolverState]);
+  }, [baseServices, params.isRemoteDesktopMode, queryConfigs, serviceResolverState]);
   const endpointShardsRef = useRef(endpointShards);
   endpointShardsRef.current = endpointShards;
   const workspaceEventSubscriptionSignature = useMemo(

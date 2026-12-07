@@ -115,6 +115,8 @@ import { WorkspaceFileTree } from "@/WorkspaceFileTree.js";
 import { WorkspaceArchivedTasksFlatSection } from "@/WorkspaceArchivedTasksFlatSection.js";
 import { WorkspaceSidebarFooter } from "@/WorkspaceSidebarFooter.js";
 import { MobileTargetSwitcher } from "@/settings/MobileTargetSwitcher.js";
+import { MobileRemoteProjectList, MobileRemoteTaskList } from "@/settings/MobileRemoteProjectSidebar.js";
+import { useMobileTargetController, type MobileRemoteProjectTarget } from "@/settings/mobileTargetController.js";
 import { WorkspacePinnedTasksSection } from "@/WorkspacePinnedTasksSection.js";
 import { WorkspaceTimelineTasksSection } from "@/WorkspaceTimelineTasksSection.js";
 import { WorkspaceGroupedTasksSection } from "@/WorkspaceGroupedTasksSection.js";
@@ -248,6 +250,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
   isDesktop = false,
   isMacDesktop: _isMacDesktop = false,
   isWindowsDesktop = false,
+  isRemoteDesktopMode = false,
   isSidebarVisible: _isSidebarVisible = true,
   onToggleSidebar: _onToggleSidebar,
   toggleSidebarShortcutLabel: _toggleSidebarShortcutLabel,
@@ -300,6 +303,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
   isDesktop?: boolean;
   isMacDesktop?: boolean;
   isWindowsDesktop?: boolean;
+  isRemoteDesktopMode?: boolean;
   isSidebarVisible?: boolean;
   onToggleSidebar?: () => void;
   toggleSidebarShortcutLabel?: string;
@@ -317,6 +321,12 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
   onFileTreeOpenChange?: (open: boolean) => void;
 }) {
   const { intl, localePreference, setLocalePreference } = useZCodeIntl();
+  const remoteTarget = useMobileTargetController();
+  const projectDirectory = isRemoteDesktopMode && remoteTarget?.snapshot.activeMode === "remote"
+    ? remoteTarget.snapshot.projectDirectory
+    : undefined;
+  const openRemoteTarget = (target: MobileRemoteProjectTarget) =>
+    remoteTarget?.controller.openRemoteProjectTarget(target) ?? Promise.resolve();
   const handleTaskRowSelect = useCallback(
     (
       targetWorkspacePath: string,
@@ -567,7 +577,10 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
     showArchivedTasks,
     taskOrganizeBy,
   });
-  const effectiveTaskViewMode = taskViewMode;
+  // 与官方 4.0.0 Web 远控保持一致：单工作区桥接不提供跨工作区 SQLite 分组视图，
+  // 远控模式下统一收敛到 workspace（项目+任务）/ timeline / archived 视图。
+  const effectiveTaskViewMode =
+    isRemoteDesktopMode && taskViewMode === "grouped" ? "workspace" : taskViewMode;
   const visibleWorkspaceTaskKeys = useMemo(
     () =>
       resolveVisibleWorkspaceTaskKeys({
@@ -635,6 +648,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
     sortBy: taskSortBy,
     visibleLimitByWorkspaceKey: workspaceTaskVisibleLimitByKey,
     defaultVisibleLimit: WORKSPACE_TASK_PAGE_SIZE,
+    isRemoteDesktopMode,
   });
   const workspaceTaskGroupByKey = useMemo(
     () =>
@@ -832,7 +846,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
     };
   }, [expandedWorkspacePaths, workspaceTabs.length]);
 
-  const isGroupedTaskGroupView = !showArchivedTasks && taskOrganizeBy === "grouped";
+  const isGroupedTaskGroupView =
+    !isRemoteDesktopMode && !showArchivedTasks && taskOrganizeBy === "grouped";
   const toggleableGroupedTaskGroupIds =
     groupedTaskGroupIds.length > 0
       ? groupedTaskGroupIds
@@ -853,11 +868,12 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
     collapsedGroupedTaskGroupIds,
   );
   const canToggleAllProjectTaskGroups =
-    !showArchivedTasks && taskOrganizeBy === "project" && projectWorkspaceTabs.length > 0;
+    !projectDirectory && !showArchivedTasks &&
+    effectiveTaskViewMode === "workspace" && projectWorkspaceTabs.length > 0;
   const showToggleAllTaskGroups = canToggleAllProjectTaskGroups || showToggleAllGroupedTaskGroups;
   const canToggleAllTaskGroups = canToggleAllProjectTaskGroups || canToggleAllGroupedTaskGroups;
   const areAllTaskGroupsExpanded =
-    taskOrganizeBy === "grouped"
+    effectiveTaskViewMode === "grouped"
       ? areAllToggleableGroupedTaskGroupsOpen
       : purposeSectionPreferences.projectsExpanded && areAllWorkspaceGroupsExpanded;
   const toggleAllTaskGroupsTransitionPending = showOptimisticGroupedTaskGroupToggle;
@@ -871,7 +887,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
     previous: lastStableTaskGroupTogglePresentationRef.current,
   });
   const activePrimaryTaskMode: PrimaryTaskMode =
-    taskOrganizeBy === "grouped" ? "grouped" : "workspace";
+    !isRemoteDesktopMode && taskOrganizeBy === "grouped" ? "grouped" : "workspace";
   const workspaceTaskViewValue = taskOrganizeBy === "chronological" ? "chronological" : "project";
   const showTaskViewFilter = activePrimaryTaskMode === "workspace" || showArchivedTasks;
   const showWorkspaceViewOptions = activePrimaryTaskMode === "workspace" && !showArchivedTasks;
@@ -1039,20 +1055,22 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
                   className="pointer-events-none absolute inset-y-0.5 left-0 rounded-full bg-background transition-[opacity,transform,width] duration-200 ease-out"
                   style={primaryTaskIndicatorStyle}
                 />
-                <TabsTrigger
-                  ref={(node) => {
-                    primaryTaskTabTriggerRefs.current.grouped = node;
-                  }}
-                  value="grouped"
-                  className="relative z-10 h-6 flex-none gap-1 rounded-full border-transparent bg-transparent py-0 pl-1.5 pr-2 text-ui-sm font-medium text-foreground-subtle transition-colors data-active:border-transparent data-active:bg-transparent data-active:text-foreground data-active:shadow-none dark:data-active:border-transparent dark:data-active:bg-transparent"
-                >
-                  <Hash aria-hidden="true" className="size-3 shrink-0" />
-                  <span>
-                    {intl.formatMessage({
-                      id: "workspaceSidebar.organizeGrouped",
-                    })}
-                  </span>
-                </TabsTrigger>
+                {!isRemoteDesktopMode ? (
+                  <TabsTrigger
+                    ref={(node) => {
+                      primaryTaskTabTriggerRefs.current.grouped = node;
+                    }}
+                    value="grouped"
+                    className="relative z-10 h-6 flex-none gap-1 rounded-full border-transparent bg-transparent py-0 pl-1.5 pr-2 text-ui-sm font-medium text-foreground-subtle transition-colors data-active:border-transparent data-active:bg-transparent data-active:text-foreground data-active:shadow-none dark:data-active:border-transparent dark:data-active:bg-transparent"
+                  >
+                    <Hash aria-hidden="true" className="size-3 shrink-0" />
+                    <span>
+                      {intl.formatMessage({
+                        id: "workspaceSidebar.organizeGrouped",
+                      })}
+                    </span>
+                  </TabsTrigger>
+                ) : null}
                 <TabsTrigger
                   ref={(node) => {
                     primaryTaskTabTriggerRefs.current.workspace = node;
@@ -1096,7 +1114,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
             ) : null}
           </div>
           <div className="flex shrink-0 items-center gap-1">
-            {taskViewMode === "grouped" ? (
+            {effectiveTaskViewMode === "grouped" ? (
               <ControlHintTooltip
                 title={workspaceReadOnlyReason ?? intl.formatMessage({ id: "taskGroup.newGroup" })}
               >
@@ -1237,13 +1255,14 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
       handleToggleAllTaskGroups,
       handleWorkspaceTaskViewChange,
       intl,
+      isRemoteDesktopMode,
       primaryTaskIndicatorStyle,
       showArchivedTasks,
       showTaskSortOptions,
       showTaskViewFilter,
       showWorkspaceViewOptions,
       taskSortBy,
-      taskViewMode,
+      effectiveTaskViewMode,
       toggleAllTaskGroupsPresentation,
       workspaceTaskViewValue,
     ],
@@ -1273,7 +1292,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
                   if (workspaceReadOnly) {
                     return;
                   }
-                  if (taskViewMode === "grouped") {
+                  if (effectiveTaskViewMode === "grouped") {
                     if (createGroupedTaskDraftAction) {
                       createGroupedTaskDraftAction();
                       return;
@@ -1370,6 +1389,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
                   activeWorkspaceIdentity={workspaceIdentity}
                   activeTaskId={activeTaskId}
                   taskSortBy={taskSortBy}
+                  isRemoteDesktopMode={isRemoteDesktopMode}
                   onSelectTask={handleTaskRowSelect}
                   onOpenFileTree={(target) => {
                     setFileTreeTarget(target);
@@ -1378,7 +1398,13 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
                 />
               ) : null}
               <div className="flex min-h-0 flex-col gap-3 px-2">
-                {taskViewMode === "archived" ? (
+                {projectDirectory && (effectiveTaskViewMode === "archived" || effectiveTaskViewMode === "timeline") ? (
+                  <MobileRemoteTaskList
+                    tasks={projectDirectory.tasks.filter((task) => task.archived === (effectiveTaskViewMode === "archived"))}
+                    sortBy={taskSortBy}
+                    onOpen={openRemoteTarget}
+                  />
+                ) : effectiveTaskViewMode === "archived" ? (
                   <WorkspaceArchivedTasksFlatSection
                     actionsContainer={archivedActionsContainer}
                     workspaceTabs={workspaceTabs}
@@ -1388,7 +1414,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
                     sortBy={taskSortBy}
                     onSelectTask={onSelectTask}
                   />
-                ) : taskViewMode === "grouped" ? (
+                ) : effectiveTaskViewMode === "grouped" ? (
                   <WorkspaceGroupedTasksSection
                     workspaceTabs={workspaceTabs}
                     activeWorkspacePath={workspacePath}
@@ -1408,13 +1434,14 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
                     onStickyGroupHeaderChange={setGroupedStickyHeader}
                     onOpenAutomations={handleOpenAutomationsMain}
                   />
-                ) : taskViewMode === "timeline" ? (
+                ) : effectiveTaskViewMode === "timeline" ? (
                   <WorkspaceTimelineTasksSection
                     workspaceTabs={workspaceTabs}
                     activeWorkspacePath={workspacePath}
                     activeWorkspaceIdentity={workspaceIdentity}
                     activeTaskId={activeTaskId}
                     taskSortBy={taskSortBy}
+                    isRemoteDesktopMode={isRemoteDesktopMode}
                     onSelectTask={handleTaskRowSelect}
                   />
                 ) : (
@@ -1489,7 +1516,13 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
                                 </DropdownMenu>
                               }
                             >
-                              {projectWorkspaceTabs.length === 0 ? (
+                              {projectDirectory?.projects.length ? (
+                                <MobileRemoteProjectList
+                                  directory={projectDirectory}
+                                  sortBy={taskSortBy}
+                                  onOpen={openRemoteTarget}
+                                />
+                              ) : (projectDirectory ? projectDirectory.projects.length : projectWorkspaceTabs.length) === 0 ? (
                                 <div className="px-3 py-2 text-ui-base text-foreground-subtle">
                                   {intl.formatMessage({
                                     id: "workspaceSidebar.noProjects",
@@ -1523,7 +1556,13 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
                                           <SortableWorkspaceSidebarItem
                                             key={tab.id}
                                             tab={tab}
-                                            isActiveWorkspace={tab.workspacePath === workspacePath}
+                                            isActiveWorkspace={
+                                              workspaceKey ===
+                                              buildTaskWorkspaceKey(
+                                                workspacePath,
+                                                workspaceIdentity,
+                                              )
+                                            }
                                             isExpanded={resolveWorkspaceDragExpanded({
                                               activeDragId: activeWorkspaceDragId,
                                               expanded: expandedWorkspacePaths.has(
@@ -1619,6 +1658,13 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
                                 </ControlHintTooltip>
                               }
                             >
+                              {projectDirectory ? (
+                                <MobileRemoteTaskList
+                                  tasks={projectDirectory.tasks.filter((task) => task.projectId === null && !task.archived)}
+                                  sortBy={taskSortBy}
+                                  onOpen={openRemoteTarget}
+                                />
+                              ) : (
                               <WorkspaceTimelineTasksSection
                                 workspaceTabs={conversationWorkspaceTabs}
                                 activeWorkspacePath={workspacePath}
@@ -1631,8 +1677,10 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebarComponent({
                                 emptyMessage={intl.formatMessage({
                                   id: "workspaceSidebar.noConversations",
                                 })}
+                                isRemoteDesktopMode={isRemoteDesktopMode}
                                 onSelectTask={handleTaskRowSelect}
                               />
+                              )}
                             </WorkspacePurposeSection>
                           ),
                         )}

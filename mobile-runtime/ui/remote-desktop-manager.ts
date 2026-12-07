@@ -4,10 +4,28 @@
  * - 管理已保存桌面设备（展示元信息落 localStorage，sid 加密落 Keystore）与账号在线设备发现；
  * - 维持持久连接，支持本机 ⇄ 远程桌面无感瞬切、断线重连与旧 sid 自动换新。
  */
-import { ChannelClient } from "@zcode/rpc";
+import { ChannelClient, Emitter, type Event } from "@zcode/rpc";
 import { RemoteServiceAccess } from "@zcode/client";
-import type { ICredentialService, IOAuthService, IServiceAccessor } from "@zcode/services";
-import type { IPlatformService, Locale } from "@zcode/shared";
+import type {
+  ICredentialService,
+  IOAuthService,
+  IServiceAccessor,
+  WindowHostControllerFrame,
+  WindowHostControllerTaskListItem,
+  WindowHostControllerTaskListResult,
+  ZCodeTaskListQuery,
+} from "@zcode/services";
+import type {
+  IPlatformService,
+  Locale,
+  ZCodeTaskMeta,
+  ZCodeWorkspaceEvent,
+} from "@zcode/shared";
+import {
+  CONTROLLER_TASKS_INDEX_TOPIC,
+  CONTROLLER_WORKSPACES_TOPIC,
+  type WindowHostControllerTopic,
+} from "@zcode/shared/zcode-protocol-v4";
 import type { MobileApiClient } from "./oauth.js";
 import {
   DEFAULT_RELAY_HTTP_ORIGIN,
@@ -21,15 +39,19 @@ import {
   type RemoteRelayFailure,
   type RemoteRelayFailureReason,
   type RemoteRelayTransportState,
+  type RemoteTaskEntry,
   type RemoteWorkspaceBridgeDescriptor,
   type RemoteWorkspaceEntry,
   type RemoteWorkspaceListResult,
 } from "./remote-relay-transport.js";
 import { RemoteRelayRpcProtocol } from "./remote-rpc-protocol.js";
+import { watchRemoteProjectDirectory } from "./remote-project-directory.js";
 import { openRemoteControlSession, scanRemoteControlQr } from "./remote-control.js";
 import type {
   MobileRemoteConnectionStatus,
   MobileRemoteDeviceSummary,
+  MobileRemoteProjectDirectory,
+  MobileRemoteProjectTarget,
   MobileTargetController,
   MobileTargetMode,
   MobileTargetSnapshot,
@@ -65,6 +87,14 @@ interface ActiveRemoteSession {
   platform: IPlatformService | null;
   bridge: RemoteWorkspaceBridgeDescriptor | null;
   workspaces: RemoteWorkspaceEntry[];
+  tasks: RemoteTaskEntry[];
+  hasTaskSnapshot: boolean;
+  conversationWorkspaceKeys: Set<string>;
+  controllerListeners: Set<() => void>;
+  bridgeCleanup: (() => void) | null;
+  workspaceListSyncGen: number;
+  workspaceListRevision: number;
+  projectDirectory?: MobileRemoteProjectDirectory;
   activeWorkspaceKey: string | null;
   activeTaskId: string | null;
   desktopAppVersion?: string;
@@ -102,6 +132,24 @@ export interface MobileRemoteDesktopManagerOptions {
 function makeRequestId(prefix: string): string {
   const rand = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   return `${prefix}-${rand}`;
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Remote RPC timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
 }
 
 function sanitizeErrorDetail(rawMessage?: string): string {
@@ -162,24 +210,198 @@ function workspaceKeyOf(item: Pick<RemoteWorkspaceEntry, "workspacePath" | "work
   return item.workspaceIdentity?.trim() || item.workspacePath;
 }
 
+function normalizeComparablePath(rawPath: string): string {
+  const trimmed = rawPath.trim().replace(/\\/g, "/");
+  const stripped =
+    trimmed.length > 1 && !/^[A-Za-z]:\/$/.test(trimmed) ? trimmed.replace(/\/+$/, "") : trimmed;
+  if (/^[A-Za-z]:(?:\/|$)/.test(stripped)) {
+    return stripped.toLowerCase();
+  }
+  return stripped;
+}
+
+function normalizeComparableWorkspaceKey(target: {
+  workspacePath?: string | null;
+  workspaceIdentity?: string | null;
+}): string {
+  const identity = target.workspaceIdentity?.trim();
+  if (identity) return identity;
+  return target.workspacePath ? normalizeComparablePath(target.workspacePath) : "";
+}
+
+function leafNameOfPath(rawPath: string): string {
+  const normalized = rawPath.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  const leaf = normalized.split("/").pop()?.trim();
+  return leaf || rawPath.trim();
+}
+
 const DEFAULT_CONVERSATION_WORKSPACE_RE = /(?:^|[\\/])\.zcode[\\/]workspace[\\/]default[\\/]?$/i;
 
 function isDefaultConversationWorkspacePath(workspacePath?: string | null): boolean {
   return Boolean(workspacePath && DEFAULT_CONVERSATION_WORKSPACE_RE.test(workspacePath.trim()));
 }
 
-function normalizeRemoteWorkspaceEntries(entries: RemoteWorkspaceEntry[]): RemoteWorkspaceEntry[] {
-  return entries.map((entry) => {
-    if (
-      entry.workspacePurpose === "conversation" ||
-      isDefaultConversationWorkspacePath(entry.workspacePath)
-    ) {
-      return entry.workspacePurpose === "conversation"
-        ? entry
-        : { ...entry, workspacePurpose: "conversation" as const };
+function isConversationWorkspaceEntry(
+  entry: { workspacePath?: string | null; workspaceIdentity?: string | null; workspacePurpose?: "project" | "conversation" },
+  conversationWorkspaceKeys?: ReadonlySet<string>,
+): boolean {
+  if (entry.workspacePurpose === "conversation") return true;
+  if (isDefaultConversationWorkspacePath(entry.workspacePath)) return true;
+  if (conversationWorkspaceKeys && conversationWorkspaceKeys.size > 0) {
+    const key = normalizeComparableWorkspaceKey(entry);
+    if (key && conversationWorkspaceKeys.has(key)) return true;
+  }
+  return false;
+}
+
+function normalizeRemoteWorkspaceEntries(
+  entries: RemoteWorkspaceEntry[],
+  tasks: readonly RemoteTaskEntry[] = [],
+  conversationWorkspaceKeys?: ReadonlySet<string>,
+): RemoteWorkspaceEntry[] {
+  const merged: RemoteWorkspaceEntry[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const entry of entries) {
+    const key = normalizeComparableWorkspaceKey(entry);
+    if (!key || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    if (isConversationWorkspaceEntry(entry, conversationWorkspaceKeys)) {
+      merged.push(
+        entry.workspacePurpose === "conversation"
+          ? entry
+          : { ...entry, workspacePurpose: "conversation" as const },
+      );
+    } else {
+      merged.push(entry);
     }
-    return entry;
-  });
+  }
+
+  for (const task of tasks) {
+    const key = normalizeComparableWorkspaceKey(task);
+    if (!key || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    merged.push({
+      workspacePath: task.workspacePath,
+      ...(task.workspaceIdentity ? { workspaceIdentity: task.workspaceIdentity } : {}),
+      ...(task.remoteSessionId ? { remoteSessionId: task.remoteSessionId } : {}),
+      label: task.workspaceLabel?.trim() || leafNameOfPath(task.workspacePath),
+      // 任务独有的执行目录没有项目归属证据，只供旧端的任务区读取。
+      workspacePurpose: "conversation",
+      kind: task.workspaceKind ?? (task.workspaceIdentity ? "remote" : "local"),
+    });
+  }
+
+  return merged;
+}
+
+function isScopeMatchingBridge(
+  scope: { workspacePath?: string | null; workspaceIdentity?: string | null } | undefined,
+  bridge: RemoteWorkspaceBridgeDescriptor,
+): boolean {
+  if (!scope) return false;
+  const scopeKey = normalizeComparableWorkspaceKey(scope);
+  const bridgeKey = normalizeComparableWorkspaceKey(bridge);
+  return Boolean(scopeKey && bridgeKey && scopeKey === bridgeKey);
+}
+
+function mapRemoteDisplayStatus(
+  status: RemoteTaskEntry["displayStatus"],
+): ZCodeTaskMeta["status"] {
+  if (status === "running" || status === "completed" || status === "error") {
+    return status;
+  }
+  return undefined;
+}
+
+function remoteTaskEntryToMeta(
+  entry: RemoteTaskEntry,
+  scopeOverride?: { workspacePath: string; workspaceIdentity?: string },
+): ZCodeTaskMeta {
+  const workspacePath = scopeOverride?.workspacePath ?? entry.workspacePath;
+  const workspaceIdentity = scopeOverride?.workspaceIdentity ?? entry.workspaceIdentity;
+  return {
+    taskId: entry.taskId,
+    traceId: entry.taskId,
+    title: entry.title,
+    workspacePath,
+    ...(workspaceIdentity ? { workspaceIdentity } : {}),
+    createdAt: typeof entry.createdAt === "number" ? entry.createdAt : 0,
+    updatedAt: typeof entry.updatedAt === "number" ? entry.updatedAt : 0,
+    mode: "auto",
+    ...(entry.provider ? { provider: entry.provider as ZCodeTaskMeta["provider"] } : {}),
+    ...(typeof entry.unreadAt === "number" ? { unreadAt: entry.unreadAt } : {}),
+    ...(mapRemoteDisplayStatus(entry.displayStatus)
+      ? { status: mapRemoteDisplayStatus(entry.displayStatus) }
+      : {}),
+    ...(entry.pinned ? { pinned: true } : {}),
+    ...(entry.archived ? { archived: true } : {}),
+  };
+}
+
+function toControllerListItem(
+  meta: ZCodeTaskMeta,
+): WindowHostControllerTaskListItem {
+  const liveStatus: WindowHostControllerTaskListItem["liveStatus"] =
+    meta.status === "running"
+      ? "running"
+      : meta.status === "completed"
+        ? "completed"
+        : meta.status === "error"
+          ? "error"
+          : "idle";
+  return {
+    ...meta,
+    sourceAvailability: "online",
+    liveStatus,
+  };
+}
+
+function matchesRemoteTaskKind(
+  task: Pick<RemoteTaskEntry, "pinned" | "archived">,
+  kind: ZCodeTaskListQuery["kind"],
+): boolean {
+  const pinned = Boolean(task.pinned);
+  const archived = Boolean(task.archived);
+  switch (kind) {
+    case "pinned":
+      return pinned && !archived;
+    case "archived":
+      return archived;
+    case "timeline":
+      return !pinned && !archived;
+    case "active":
+    default:
+      return !archived;
+  }
+}
+
+function compareTaskMeta(
+  left: ZCodeTaskMeta,
+  right: ZCodeTaskMeta,
+  sortBy: "created" | "updated",
+): number {
+  const leftTime = sortBy === "created" ? left.createdAt : left.updatedAt;
+  const rightTime = sortBy === "created" ? right.createdAt : right.updatedAt;
+  if (rightTime !== leftTime) return rightTime - leftTime;
+  if (right.updatedAt !== left.updatedAt) return right.updatedAt - left.updatedAt;
+  return left.taskId.localeCompare(right.taskId);
+}
+
+function filterSessionTasksForScope(
+  tasks: readonly RemoteTaskEntry[],
+  scope: { workspacePath: string; workspaceIdentity?: string },
+  kind: ZCodeTaskListQuery["kind"],
+): ZCodeTaskMeta[] {
+  const targetKey = normalizeComparableWorkspaceKey(scope);
+  if (!targetKey) return [];
+  return tasks
+    .filter(
+      (task) =>
+        normalizeComparableWorkspaceKey(task) === targetKey && matchesRemoteTaskKind(task, kind),
+    )
+    .map((task) => remoteTaskEntryToMeta(task, scope))
+    .sort((a, b) => compareTaskMeta(a, b, "updated"));
 }
 
 function isUnbridgedChannelError(err: unknown): boolean {
@@ -381,66 +603,505 @@ function selectInitialWorkspace(bootstrap: RemoteBootstrapResult): {
 function createRemoteSafeServiceAccessor(
   rawAccess: RemoteServiceAccess,
   bridge: RemoteWorkspaceBridgeDescriptor,
-): IServiceAccessor {
+  session: ActiveRemoteSession,
+): { services: IServiceAccessor; dispose: () => void } {
   type WindowCtrl = NonNullable<IServiceAccessor["windowControllerService"]>;
-  // 确保缺失的远端桌面可选通道（例如老桌面未注册某个新通道）不会导致 UI 订阅崩溃。
+  const frameEmitter = new Emitter<WindowHostControllerFrame>();
+  const subscriptions = new Map<string, WindowHostControllerTopic>();
+  const topicStates: Record<WindowHostControllerTopic, { logEpoch: string; seq: number }> = {
+    [CONTROLLER_TASKS_INDEX_TOPIC]: { logEpoch: makeRequestId("remote-ctrl-epoch"), seq: 0 },
+    [CONTROLLER_WORKSPACES_TOPIC]: { logEpoch: makeRequestId("remote-ctrl-epoch"), seq: 0 },
+  };
+  const disposables: Array<{ dispose(): void }> = [];
+
+  const emitControllerTasksSnapshot = () => {
+    const state = topicStates[CONTROLLER_TASKS_INDEX_TOPIC];
+    for (const [subscriptionId, topic] of subscriptions) {
+      if (topic !== CONTROLLER_TASKS_INDEX_TOPIC) continue;
+      frameEmitter.fire({
+        topic: CONTROLLER_TASKS_INDEX_TOPIC,
+        subscriptionId,
+        logEpoch: state.logEpoch,
+        fromSeq: 0,
+        toSeq: state.seq,
+        sentAt: Date.now(),
+        payload: {
+          kind: "snapshot",
+          snapshot: {
+            protocolVersion: 1,
+            logEpoch: state.logEpoch,
+            tasks: [],
+          },
+        },
+      } as WindowHostControllerFrame);
+    }
+  };
+
+  const emitControllerWorkspacesSnapshot = (subscriptionId: string) => {
+    const state = topicStates[CONTROLLER_WORKSPACES_TOPIC];
+    frameEmitter.fire({
+      topic: CONTROLLER_WORKSPACES_TOPIC,
+      subscriptionId,
+      logEpoch: state.logEpoch,
+      fromSeq: 0,
+      toSeq: state.seq,
+      sentAt: Date.now(),
+      payload: {
+        kind: "snapshot",
+        snapshot: {
+          protocolVersion: 1,
+          logEpoch: state.logEpoch,
+          workspaces: session.workspaces.map((ws) => ({
+            workspacePath: ws.workspacePath,
+            ...(ws.workspaceIdentity ? { workspaceIdentity: ws.workspaceIdentity } : {}),
+            ...(ws.remoteSessionId ? { remoteSessionId: ws.remoteSessionId } : {}),
+            sourceAvailability: "online",
+            connectionState: "online",
+          })),
+        },
+      },
+    } as WindowHostControllerFrame);
+  };
+
+  const onSessionTasksChanged = () => {
+    emitControllerTasksSnapshot();
+  };
+  session.controllerListeners.add(onSessionTasksChanged);
+
+  try {
+    const bridgeEventDisposable = rawAccess.zcodeTaskService.onDynamicWorkspaceEvent({
+      workspacePath: bridge.workspacePath,
+      ...(bridge.workspaceIdentity ? { workspaceIdentity: bridge.workspaceIdentity } : {}),
+    })((event: ZCodeWorkspaceEvent) => {
+      if (event.type === "workspace_task_list_changed") {
+        emitControllerTasksSnapshot();
+      }
+    });
+    if (bridgeEventDisposable && typeof bridgeEventDisposable.dispose === "function") {
+      disposables.push(bridgeEventDisposable);
+    }
+  } catch {
+    // ignore if bridge workspace event channel is unavailable
+  }
+
+  const queryBridgedTasksForKind = async (
+    scope: { workspacePath: string; workspaceIdentity?: string },
+    kind: ZCodeTaskListQuery["kind"],
+  ): Promise<ZCodeTaskMeta[]> => {
+    const scopeArg = {
+      workspacePath: scope.workspacePath,
+      ...(scope.workspaceIdentity ? { workspaceIdentity: scope.workspaceIdentity } : {}),
+    };
+    const rpcTimeoutMs = session.hasTaskSnapshot ? 2500 : 5000;
+    try {
+      if (kind === "pinned") {
+        return await withTimeout(rawAccess.zcodeTaskService.listPinnedTasks(scopeArg), rpcTimeoutMs);
+      }
+      if (kind === "archived") {
+        return await withTimeout(rawAccess.zcodeTaskService.listArchivedTasks(scopeArg), rpcTimeoutMs);
+      }
+      if (kind === "active") {
+        const [pinned, active] = await Promise.all([
+          withTimeout(rawAccess.zcodeTaskService.listPinnedTasks(scopeArg), rpcTimeoutMs).catch(
+            () => [] as ZCodeTaskMeta[],
+          ),
+          withTimeout(rawAccess.zcodeTaskService.listTasks(scopeArg), rpcTimeoutMs),
+        ]);
+        const merged = new Map<string, ZCodeTaskMeta>();
+        for (const item of [...pinned, ...active]) {
+          merged.set(`${normalizeComparableWorkspaceKey(item)}::${item.taskId}`, item);
+        }
+        return [...merged.values()];
+      }
+      // "timeline" = active non-pinned non-archived
+      return await withTimeout(rawAccess.zcodeTaskService.listTasks(scopeArg), rpcTimeoutMs);
+    } catch {
+      return filterSessionTasksForScope(session.tasks, scope, kind);
+    }
+  };
+
+  const applyOptimisticTaskMutation = (
+    taskId: string,
+    scope: { workspacePath?: string; workspaceIdentity?: string },
+    patch: { pinned?: boolean; archived?: boolean; title?: string; deleted?: boolean },
+  ) => {
+    const scopeKey = normalizeComparableWorkspaceKey(scope);
+    if (!scopeKey) return;
+    if (patch.deleted) {
+      session.tasks = session.tasks.filter(
+        (t) => !(t.taskId === taskId && normalizeComparableWorkspaceKey(t) === scopeKey),
+      );
+    } else {
+      session.tasks = session.tasks.map((t) => {
+        if (t.taskId !== taskId || normalizeComparableWorkspaceKey(t) !== scopeKey) return t;
+        return {
+          ...t,
+          ...(patch.pinned !== undefined ? { pinned: patch.pinned } : {}),
+          ...(patch.archived !== undefined ? { archived: patch.archived } : {}),
+          ...(patch.title !== undefined ? { title: patch.title } : {}),
+        };
+      });
+    }
+    for (const listener of session.controllerListeners) {
+      try {
+        listener();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  // 远控单工作区桥接不暴露跨工作区 windowControllerService；此处按 query.workspaceScopes 与
+  // query.kind 严格隔离查询（当前桥接工作区直连远端 zcodeTaskService，其余桌面工作区由
+  // workspace-list-response / workspace-list-updated 快照提供），彻底杜绝任务与项目串读。
   const safeWindowController = new Proxy(rawAccess.windowControllerService as WindowCtrl, {
     get(target, prop, receiver) {
       if (prop === "listTaskList") {
-        return async (query: Parameters<WindowCtrl["listTaskList"]>[0]) => {
-          try {
-            return await target.listTaskList(query);
-          } catch {
-            // 降级：部分远控桥未直接暴露 windowControllerService 时改由 zcodeTaskService 回源。
-            const items = await rawAccess.zcodeTaskService.listTasks({
-              workspacePath: bridge.workspacePath,
-              ...(bridge.workspaceIdentity ? { workspaceIdentity: bridge.workspaceIdentity } : {}),
-            });
-            return { items, total: items.length, hasMore: false };
+        return async (query: ZCodeTaskListQuery): Promise<WindowHostControllerTaskListResult> => {
+          const scopes = Array.isArray(query.workspaceScopes) ? query.workspaceScopes : [];
+          if (scopes.length === 0) {
+            return { items: [], total: 0, hasMore: false };
           }
+          const search = query.search?.trim().toLocaleLowerCase() ?? "";
+          const sortBy = query.sortBy === "created" ? "created" : "updated";
+          const byKey = new Map<string, ZCodeTaskMeta>();
+
+          const perScopeLists = await Promise.all(
+            scopes.map(async (scope) => {
+              if (isScopeMatchingBridge(scope, bridge)) {
+                const liveItems = await queryBridgedTasksForKind(scope, query.kind);
+                return liveItems.map((item) => ({
+                  ...item,
+                  workspacePath: scope.workspacePath,
+                  ...(scope.workspaceIdentity ? { workspaceIdentity: scope.workspaceIdentity } : {}),
+                }));
+              }
+              return filterSessionTasksForScope(session.tasks, scope, query.kind);
+            }),
+          );
+
+          for (const list of perScopeLists) {
+            for (const item of list) {
+              if (
+                search &&
+                !`${item.title ?? ""} ${item.workspacePath ?? ""}`
+                  .toLocaleLowerCase()
+                  .includes(search)
+              ) {
+                continue;
+              }
+              byKey.set(`${normalizeComparableWorkspaceKey(item)}::${item.taskId}`, item);
+            }
+          }
+
+          const sorted = [...byKey.values()].sort((a, b) => compareTaskMeta(a, b, sortBy));
+          const total = sorted.length;
+          const limit =
+            typeof query.limit === "number" && Number.isFinite(query.limit) && query.limit > 0
+              ? Math.floor(query.limit)
+              : undefined;
+          const sliced = limit !== undefined ? sorted.slice(0, limit) : sorted;
+          return {
+            items: sliced.map(toControllerListItem),
+            total,
+            hasMore: total > sliced.length,
+          };
         };
       }
       if (prop === "onDynamicControllerFrame") {
-        return () => (listener: (frame: unknown) => void) => {
-          try {
-            return target.onDynamicControllerFrame()(listener as never);
-          } catch {
-            return { dispose() {} };
-          }
-        };
+        return () => frameEmitter.event;
       }
       if (prop === "subscribeControllerV4") {
         return async (params: Parameters<WindowCtrl["subscribeControllerV4"]>[0]) => {
-          try {
-            return await target.subscribeControllerV4(params);
-          } catch {
-            return {
-              ack: {
-                subscriptionId: "fallback-noop",
-                mode: "snapshot" as const,
-                logEpoch: "fallback",
-              },
-            };
-          }
+          const topic: WindowHostControllerTopic =
+            params.topic === CONTROLLER_WORKSPACES_TOPIC
+              ? CONTROLLER_WORKSPACES_TOPIC
+              : CONTROLLER_TASKS_INDEX_TOPIC;
+          const subscriptionId = makeRequestId("remote-ctrl-sub");
+          subscriptions.set(subscriptionId, topic);
+          queueMicrotask(() => {
+            if (!subscriptions.has(subscriptionId)) return;
+            if (topic === CONTROLLER_WORKSPACES_TOPIC) {
+              emitControllerWorkspacesSnapshot(subscriptionId);
+            } else {
+              emitControllerTasksSnapshot();
+            }
+          });
+          return {
+            ack: {
+              subscriptionId,
+              mode: "snapshot" as const,
+              logEpoch: topicStates[topic].logEpoch,
+            },
+          };
+        };
+      }
+      if (prop === "resyncControllerV4") {
+        return async (params: { subscriptionId: string }) => {
+          const topic = subscriptions.get(params.subscriptionId) ?? CONTROLLER_TASKS_INDEX_TOPIC;
+          queueMicrotask(() => {
+            if (!subscriptions.has(params.subscriptionId)) return;
+            if (topic === CONTROLLER_WORKSPACES_TOPIC) {
+              emitControllerWorkspacesSnapshot(params.subscriptionId);
+            } else {
+              emitControllerTasksSnapshot();
+            }
+          });
+          return {
+            ack: {
+              subscriptionId: params.subscriptionId,
+              mode: "snapshot" as const,
+              logEpoch: topicStates[topic].logEpoch,
+            },
+          };
         };
       }
       if (prop === "unsubscribeControllerV4") {
         return async (params: Parameters<WindowCtrl["unsubscribeControllerV4"]>[0]) => {
-          try {
-            await target.unsubscribeControllerV4(params);
-          } catch {
-            // ignore
-          }
+          subscriptions.delete(params.subscriptionId);
         };
       }
       return Reflect.get(target, prop, receiver);
     },
   });
 
+  const rawTaskService = rawAccess.zcodeTaskService;
+  const safeTaskService = new Proxy(rawTaskService as unknown as Record<string, unknown>, {
+    get(target, prop, receiver) {
+      if (prop === "listTasks") {
+        return async (scope: { workspacePath: string; workspaceIdentity?: string }) => {
+          if (isScopeMatchingBridge(scope, bridge)) {
+            try {
+              return await withTimeout(
+                rawTaskService.listTasks(scope),
+                session.hasTaskSnapshot ? 2500 : 5000,
+              );
+            } catch {
+              return filterSessionTasksForScope(session.tasks, scope, "timeline");
+            }
+          }
+          return filterSessionTasksForScope(session.tasks, scope, "timeline");
+        };
+      }
+      if (prop === "listPinnedTasks") {
+        return async (scope: { workspacePath: string; workspaceIdentity?: string }) => {
+          if (isScopeMatchingBridge(scope, bridge)) {
+            try {
+              return await withTimeout(
+                rawTaskService.listPinnedTasks(scope),
+                session.hasTaskSnapshot ? 2500 : 5000,
+              );
+            } catch {
+              return filterSessionTasksForScope(session.tasks, scope, "pinned");
+            }
+          }
+          return filterSessionTasksForScope(session.tasks, scope, "pinned");
+        };
+      }
+      if (prop === "listArchivedTasks") {
+        return async (scope: { workspacePath: string; workspaceIdentity?: string }) => {
+          if (isScopeMatchingBridge(scope, bridge)) {
+            try {
+              return await withTimeout(
+                rawTaskService.listArchivedTasks(scope),
+                session.hasTaskSnapshot ? 2500 : 5000,
+              );
+            } catch {
+              return filterSessionTasksForScope(session.tasks, scope, "archived");
+            }
+          }
+          return filterSessionTasksForScope(session.tasks, scope, "archived");
+        };
+      }
+      if (prop === "listPinnedTaskIds") {
+        return async () => {
+          const bridgeIds = await withTimeout(
+            rawTaskService.listPinnedTaskIds(),
+            session.hasTaskSnapshot ? 2500 : 5000,
+          ).catch(() => [] as string[]);
+          const snapIds = session.tasks
+            .filter((t) => Boolean(t.pinned) && !t.archived)
+            .map((t) => t.taskId);
+          return [...new Set([...bridgeIds, ...snapIds])];
+        };
+      }
+      if (prop === "listDeletedTaskIds") {
+        return async (scope: { workspacePath: string; workspaceIdentity?: string }) => {
+          if (isScopeMatchingBridge(scope, bridge)) {
+            return (
+              (await withTimeout(
+                rawTaskService.listDeletedTaskIds?.(scope) ?? Promise.resolve([]),
+                2500,
+              ).catch(() => [])) ?? []
+            );
+          }
+          return [];
+        };
+      }
+      if (prop === "onDynamicWorkspaceEvent") {
+        return (scope: { workspacePath: string; workspaceIdentity?: string }): Event<ZCodeWorkspaceEvent> => {
+          return (listener) => {
+            const subDisposables: Array<{ dispose(): void }> = [];
+            if (isScopeMatchingBridge(scope, bridge)) {
+              try {
+                const d = rawTaskService.onDynamicWorkspaceEvent(scope)(listener);
+                if (d && typeof d.dispose === "function") subDisposables.push(d);
+              } catch {
+                // ignore
+              }
+            }
+            const onSnap = () => {
+              listener({
+                type: "workspace_task_list_changed",
+                workspacePath: scope.workspacePath,
+                ...(scope.workspaceIdentity ? { workspaceIdentity: scope.workspaceIdentity } : {}),
+                reason: "task_meta_changed",
+              } as ZCodeWorkspaceEvent);
+            };
+            session.controllerListeners.add(onSnap);
+            subDisposables.push({
+              dispose() {
+                session.controllerListeners.delete(onSnap);
+              },
+            });
+            return {
+              dispose() {
+                for (const d of subDisposables) {
+                  try {
+                    d.dispose();
+                  } catch {
+                    // ignore
+                  }
+                }
+              },
+            };
+          };
+        };
+      }
+      if (prop === "setTaskPinned") {
+        return async (params: {
+          taskId: string;
+          workspacePath: string;
+          workspaceIdentity?: string;
+          pinned: boolean;
+        }) => {
+          const res = await rawTaskService.setTaskPinned(params);
+          applyOptimisticTaskMutation(params.taskId, params, {
+            pinned: params.pinned,
+            archived: false,
+          });
+          return res;
+        };
+      }
+      if (prop === "archiveTask") {
+        return async (params: {
+          taskId: string;
+          workspacePath: string;
+          workspaceIdentity?: string;
+        }) => {
+          const res = await rawTaskService.archiveTask(params);
+          applyOptimisticTaskMutation(params.taskId, params, {
+            pinned: false,
+            archived: true,
+          });
+          return res;
+        };
+      }
+      if (prop === "unarchiveTask") {
+        return async (params: {
+          taskId: string;
+          workspacePath: string;
+          workspaceIdentity?: string;
+        }) => {
+          const res = await rawTaskService.unarchiveTask(params);
+          applyOptimisticTaskMutation(params.taskId, params, {
+            pinned: false,
+            archived: false,
+          });
+          return res;
+        };
+      }
+      if (prop === "deleteTask") {
+        return async (params: {
+          taskId: string;
+          workspacePath: string;
+          workspaceIdentity?: string;
+        }) => {
+          const res = await rawTaskService.deleteTask(params);
+          applyOptimisticTaskMutation(params.taskId, params, { deleted: true });
+          return res;
+        };
+      }
+      if (prop === "renameTask") {
+        return async (params: {
+          taskId: string;
+          workspacePath: string;
+          workspaceIdentity?: string;
+          title: string;
+        }) => {
+          const res = await rawTaskService.renameTask(params);
+          applyOptimisticTaskMutation(params.taskId, params, { title: params.title });
+          return res;
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  const rawAgentService = rawAccess.zcodeAgentService;
+  const nonBridgedIndexSubs = new Set<string>();
+  const safeAgentService = new Proxy(rawAgentService as unknown as Record<string, unknown>, {
+    get(target, prop, receiver) {
+      if (prop === "subscribeSessionsIndexV4") {
+        return async (params: { workspacePath?: string; workspaceIdentity?: string } & Record<string, unknown>) => {
+          if (isScopeMatchingBridge(params, bridge)) {
+            return rawAgentService.subscribeSessionsIndexV4(params as never);
+          }
+          const subscriptionId = makeRequestId("remote-non-bridged-idx");
+          nonBridgedIndexSubs.add(subscriptionId);
+          return {
+            ack: {
+              subscriptionId,
+              mode: "snapshot" as const,
+              logEpoch: "remote-non-bridged",
+            },
+          };
+        };
+      }
+      if (prop === "unsubscribeSessionsIndexV4") {
+        return async (params: { subscriptionId?: string } & Record<string, unknown>) => {
+          if (params?.subscriptionId && nonBridgedIndexSubs.delete(params.subscriptionId)) {
+            return;
+          }
+          return rawAgentService.unsubscribeSessionsIndexV4(params as never);
+        };
+      }
+      if (prop === "resyncSessionsIndexV4") {
+        return async (params: { subscriptionId?: string } & Record<string, unknown>) => {
+          if (params?.subscriptionId && nonBridgedIndexSubs.has(params.subscriptionId)) {
+            return {
+              ack: {
+                subscriptionId: params.subscriptionId,
+                mode: "snapshot" as const,
+                logEpoch: "remote-non-bridged",
+              },
+            };
+          }
+          return rawAgentService.resyncSessionsIndexV4(params as never);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
   const wrappedCache = new Map<string, unknown>();
-  return new Proxy(rawAccess as unknown as Record<string, unknown>, {
+  const services = new Proxy(rawAccess as unknown as Record<string, unknown>, {
     get(target, prop, receiver) {
       if (prop === "windowControllerService") return safeWindowController;
+      if (prop === "zcodeTaskService") return safeTaskService;
+      if (prop === "zcodeAgentService") return safeAgentService;
       if (typeof prop === "string") {
         if (wrappedCache.has(prop)) return wrappedCache.get(prop);
         const raw = Reflect.get(target, prop, receiver);
@@ -451,6 +1112,23 @@ function createRemoteSafeServiceAccessor(
       return Reflect.get(target, prop, receiver);
     },
   }) as unknown as IServiceAccessor;
+
+  const dispose = () => {
+    session.controllerListeners.delete(onSessionTasksChanged);
+    subscriptions.clear();
+    nonBridgedIndexSubs.clear();
+    for (const d of disposables) {
+      try {
+        d.dispose();
+      } catch {
+        // ignore
+      }
+    }
+    disposables.length = 0;
+    frameEmitter.dispose();
+  };
+
+  return { services, dispose };
 }
 
 const PROXIED_PLATFORM_METHODS = new Set([
@@ -820,6 +1498,7 @@ export class MobileRemoteDesktopManager implements MobileTargetController {
       loadingDevices: this.loadingDevices,
       devices,
       workspaces: activeSession?.workspaces ?? [],
+      projectDirectory: activeSession?.projectDirectory,
       activeWorkspaceKey: activeSession?.activeWorkspaceKey ?? null,
       activeTaskId: activeSession?.activeTaskId ?? null,
     };
@@ -1101,6 +1780,18 @@ export class MobileRemoteDesktopManager implements MobileTargetController {
     }
   }
 
+  async openRemoteProjectTarget(target: MobileRemoteProjectTarget): Promise<void> {
+    const session = this.activeDeviceKey && this.sessions.get(this.activeDeviceKey);
+    if (this.activeMode !== "remote" || !session || session.status !== "paired") return;
+    if ("taskId" in target) {
+      await this.openWorkspaceBridge(session, workspaceKeyOf(target), target.taskId, {
+        taskHostId: target.hostId,
+      });
+    } else if (session.activeWorkspaceKey) {
+      await this.openWorkspaceBridge(session, session.activeWorkspaceKey, undefined, { project: target });
+    }
+  }
+
   private async startRelaySession(params: {
     deviceKey: string;
     deviceSid: string;
@@ -1127,6 +1818,13 @@ export class MobileRemoteDesktopManager implements MobileTargetController {
       platform: null,
       bridge: null,
       workspaces: [],
+      tasks: [],
+      hasTaskSnapshot: false,
+      conversationWorkspaceKeys: new Set<string>(),
+      controllerListeners: new Set<() => void>(),
+      bridgeCleanup: null,
+      workspaceListSyncGen: 0,
+      workspaceListRevision: 0,
       activeWorkspaceKey: null,
       activeTaskId: null,
       status: "connecting",
@@ -1194,10 +1892,7 @@ export class MobileRemoteDesktopManager implements MobileTargetController {
       onAppPayload: (payload) => {
         if (payload.zcode_type === "workspace-list-updated" && payload.result && typeof payload.result === "object") {
           const result = payload.result as RemoteWorkspaceListResult;
-          session.workspaces = Array.isArray(result.workspaces)
-            ? normalizeRemoteWorkspaceEntries(result.workspaces)
-            : session.workspaces;
-          this.emit();
+          this.applyWorkspaceListSnapshot(session, result);
           return;
         }
         if (
@@ -1266,6 +1961,137 @@ export class MobileRemoteDesktopManager implements MobileTargetController {
     this.emit();
   }
 
+  private notifySessionControllers(session: ActiveRemoteSession): void {
+    for (const listener of session.controllerListeners) {
+      try {
+        listener();
+      } catch {
+        // ignore listener failure
+      }
+    }
+  }
+
+  private applyWorkspaceListSnapshot(
+    session: ActiveRemoteSession,
+    result: Pick<RemoteWorkspaceListResult, "workspaces" | "tasks">,
+  ): void {
+    session.workspaceListRevision += 1;
+    const nextTasks = Array.isArray(result.tasks) ? result.tasks : session.tasks;
+    if (Array.isArray(result.tasks)) {
+      session.tasks = result.tasks;
+      session.hasTaskSnapshot = true;
+    }
+    const rawWorkspaces = Array.isArray(result.workspaces) ? result.workspaces : session.workspaces;
+    for (const ws of rawWorkspaces) {
+      if (isConversationWorkspaceEntry(ws, session.conversationWorkspaceKeys)) {
+        const key = normalizeComparableWorkspaceKey(ws);
+        if (key) session.conversationWorkspaceKeys.add(key);
+      }
+    }
+    session.workspaces = normalizeRemoteWorkspaceEntries(
+      rawWorkspaces,
+      nextTasks,
+      session.conversationWorkspaceKeys,
+    );
+    if (
+      session.bridge &&
+      session.bridge.workspacePurpose !== "conversation" &&
+      isConversationWorkspaceEntry(session.bridge, session.conversationWorkspaceKeys)
+    ) {
+      session.bridge = { ...session.bridge, workspacePurpose: "conversation" };
+    }
+    this.notifySessionControllers(session);
+    this.emit();
+  }
+
+  private async requestWorkspaceListOnce(session: ActiveRemoteSession): Promise<RemoteWorkspaceListResult | null> {
+    if (this.disposed || this.sessions.get(session.deviceKey) !== session || session.status !== "paired") {
+      return null;
+    }
+    try {
+      const requestId = makeRequestId("workspace-list");
+      const reply = await session.relay.requestAppPayload(
+        { zcode_type: "workspace-list-request", requestId },
+        (p): p is Record<string, unknown> =>
+          p.zcode_type === "workspace-list-response" && p.requestId === requestId,
+        10_000,
+      );
+      const result = reply.result as RemoteWorkspaceListResult | undefined;
+      if (result && typeof result === "object") {
+        return Array.isArray(result.workspaces) ? result : null;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async syncRemoteWorkspaceListAndMetadata(
+    session: ActiveRemoteSession,
+    rawServices: RemoteServiceAccess,
+  ): Promise<void> {
+    const syncGen = ++session.workspaceListSyncGen;
+    const isStale = () =>
+      this.disposed ||
+      this.sessions.get(session.deviceKey) !== session ||
+      session.workspaceListSyncGen !== syncGen;
+
+    // 1) 向桌面端请求完整 workspace-list-response（含跨工作区 workspaces + tasks 快照），
+    //    对齐官方 4.0.0 Web 远控，桌面延迟恢复未激活项目时做短暂重试。
+    const retryDelays = [0, 700, 1500];
+    for (const delay of retryDelays) {
+      if (delay > 0) {
+        await new Promise((r) => setTimeout(r, delay));
+      }
+      if (isStale()) return;
+      const revision = session.workspaceListRevision;
+      const result = await this.requestWorkspaceListOnce(session);
+      if (isStale()) return;
+      // 实时推送先到时，迟到的请求结果不能覆盖较新的桌面目录。
+      if (result && revision === session.workspaceListRevision) {
+        this.applyWorkspaceListSnapshot(session, result);
+      }
+      if (result && (session.tasks.length > 0 || session.workspaces.length > 1)) {
+        break;
+      }
+    }
+
+    // 2) 读取桌面端 conversation workspace 路径与 lastWorkspaceSession 目的标注，
+    //    即使桌面端自定义了 dataBaseDir 也能精确把对话目录归到“任务”而非“项目”。
+    let addedConversationKey = false;
+    try {
+      const conv = await withTimeout(rawServices.fileService.ensureConversationWorkspace(), 3500);
+      const convKey = normalizeComparableWorkspaceKey({ workspacePath: conv?.path });
+      if (!isStale() && convKey && !session.conversationWorkspaceKeys.has(convKey)) {
+        session.conversationWorkspaceKeys.add(convKey);
+        addedConversationKey = true;
+      }
+    } catch {
+      // ignore if unsupported on remote host
+    }
+    try {
+      const settings = await withTimeout(rawServices.settingService.get(), 3500);
+      if (isStale()) return;
+      const lastSessions = Array.isArray(settings?.lastWorkspaceSession)
+        ? settings.lastWorkspaceSession
+        : [];
+      for (const entry of lastSessions) {
+        if (entry && typeof entry === "object" && entry.kind === "local" && entry.workspacePurpose === "conversation") {
+          const convKey = normalizeComparableWorkspaceKey({ workspacePath: entry.workspacePath });
+          if (convKey && !session.conversationWorkspaceKeys.has(convKey)) {
+            session.conversationWorkspaceKeys.add(convKey);
+            addedConversationKey = true;
+          }
+        }
+      }
+    } catch {
+      // ignore if settingService is unavailable on remote host
+    }
+    if (addedConversationKey && !isStale()) {
+      this.applyWorkspaceListSnapshot(session, { workspaces: session.workspaces });
+    }
+  }
+
   private async bootstrapAndOpenInitialWorkspace(
     session: ActiveRemoteSession,
     preferredWorkspaceKey?: string,
@@ -1286,7 +2112,15 @@ export class MobileRemoteDesktopManager implements MobileTargetController {
       if (!bootstrap || !Array.isArray(bootstrap.workspaces)) {
         throw new RemoteRelayError("unexpected-error", false, "桌面端工作区数据无效");
       }
-      session.workspaces = normalizeRemoteWorkspaceEntries(bootstrap.workspaces);
+      if (Array.isArray(bootstrap.tasks)) {
+        session.tasks = bootstrap.tasks;
+        session.hasTaskSnapshot = true;
+      }
+      session.workspaces = normalizeRemoteWorkspaceEntries(
+        bootstrap.workspaces,
+        session.tasks,
+        session.conversationWorkspaceKeys,
+      );
       session.desktopAppVersion = bootstrap.desktopAppVersion;
 
       const target = preferredWorkspaceKey
@@ -1320,6 +2154,7 @@ export class MobileRemoteDesktopManager implements MobileTargetController {
     session: ActiveRemoteSession,
     workspaceKey: string,
     taskId?: string,
+    target?: { project: { projectId: string; hostId: string } } | { taskHostId: string },
   ): Promise<void> {
     const bridgeSessionId = makeRequestId("bridge");
     const requestId = makeRequestId("workspace-bridge");
@@ -1336,30 +2171,43 @@ export class MobileRemoteDesktopManager implements MobileTargetController {
         ...(session.recoveryId ? { recoveryId: session.recoveryId } : {}),
         workspaceKey,
         ...(taskId ? { taskId } : {}),
+        ...target,
       },
       (p): p is Record<string, unknown> =>
-        p.zcode_type === "workspace-bridge-ready" && p.bridgeSessionId === bridgeSessionId,
+        (p.zcode_type === "workspace-bridge-ready" || p.zcode_type === "workspace-bridge-error") &&
+        p.bridgeSessionId === bridgeSessionId,
       15_000,
     );
 
+    if (this.sessions.get(session.deviceKey) !== session || session.pendingBridgeSessionId !== bridgeSessionId) {
+      return;
+    }
+    if (reply.zcode_type === "workspace-bridge-error") {
+      session.pendingBridgeSessionId = undefined;
+      session.pendingEarlyFrames = undefined;
+      throw new RemoteRelayError("unexpected-error", false, typeof reply.error === "string" ? reply.error : undefined);
+    }
     const rawBridge = reply.bridge as RemoteWorkspaceBridgeDescriptor | undefined;
     if (!rawBridge || typeof rawBridge.workspacePath !== "string") {
       throw new RemoteRelayError("unexpected-error", false, "建立工作区桥接失败");
     }
+    const rawBridgeCompKey = normalizeComparableWorkspaceKey(rawBridge);
     const matchedWs = session.workspaces.find(
       (ws) =>
         workspaceKeyOf(ws) === rawBridge.workspaceKey ||
-        ws.workspacePath === rawBridge.workspacePath,
+        normalizeComparableWorkspaceKey(ws) === rawBridgeCompKey,
     );
     const resolvedPurpose =
-      rawBridge.workspacePurpose === "conversation" ||
-      matchedWs?.workspacePurpose === "conversation" ||
-      isDefaultConversationWorkspacePath(rawBridge.workspacePath)
+      isConversationWorkspaceEntry(rawBridge, session.conversationWorkspaceKeys) ||
+      (matchedWs && isConversationWorkspaceEntry(matchedWs, session.conversationWorkspaceKeys))
         ? ("conversation" as const)
         : (rawBridge.workspacePurpose ?? matchedWs?.workspacePurpose);
-    const bridge: RemoteWorkspaceBridgeDescriptor = resolvedPurpose
-      ? { ...rawBridge, workspacePurpose: resolvedPurpose }
-      : rawBridge;
+    const canonicalBridgePath = matchedWs?.workspacePath ?? rawBridge.workspacePath;
+    const bridge: RemoteWorkspaceBridgeDescriptor = {
+      ...rawBridge,
+      workspacePath: canonicalBridgePath,
+      ...(resolvedPurpose ? { workspacePurpose: resolvedPurpose } : {}),
+    };
     session.recoveryId = undefined;
 
     const rpcProtocol = new RemoteRelayRpcProtocol({
@@ -1384,11 +2232,16 @@ export class MobileRemoteDesktopManager implements MobileTargetController {
 
     const channelClient = new ChannelClient(rpcProtocol.protocol);
     const rawServices = new RemoteServiceAccess(channelClient);
-    const services = createRemoteSafeServiceAccessor(rawServices, bridge);
+    const { services, dispose: disposeSafeServices } = createRemoteSafeServiceAccessor(
+      rawServices,
+      bridge,
+      session,
+    );
     const platform = createRemotePlatformProxy(this.options.localPlatform, session.relay);
 
     const prevProtocol = session.protocol;
     const prevClient = session.client;
+    const prevCleanup = session.bridgeCleanup;
     const earlyFrames =
       session.pendingBridgeSessionId === bridge.bridgeSessionId
         ? (session.pendingEarlyFrames ?? [])
@@ -1400,14 +2253,33 @@ export class MobileRemoteDesktopManager implements MobileTargetController {
     session.services = services;
     session.platform = platform;
     session.bridge = bridge;
+    session.bridgeCleanup = disposeSafeServices;
     session.activeWorkspaceKey = bridge.workspaceKey;
     session.activeTaskId = bridge.initialTaskId ?? taskId ?? null;
 
+    prevCleanup?.();
     prevClient?.dispose();
     prevProtocol?.dispose();
 
     for (const frame of earlyFrames) {
       rpcProtocol.acceptPayload(frame);
+    }
+    // 未声明窗口目录能力的远端 Source 的 project 通道不是被控桌面的窗口目录。
+    if (bridge.kind === "local" || bridge.capabilities?.windowProjectDirectory === true) {
+      const stopDirectory = watchRemoteProjectDirectory({
+        client: channelClient,
+        services: rawServices,
+        useWindowDirectory: bridge.kind === "remote",
+        previousDirectory: session.projectDirectory,
+        onChange: (directory) => {
+          session.projectDirectory = directory;
+          this.emit();
+        },
+      });
+      session.bridgeCleanup = () => {
+        stopDirectory();
+        disposeSafeServices();
+      };
     }
 
     session.relay.sendPayload({
@@ -1425,9 +2297,14 @@ export class MobileRemoteDesktopManager implements MobileTargetController {
       },
     });
     this.emit();
+    void this.syncRemoteWorkspaceListAndMetadata(session, rawServices);
   }
 
   private teardownSession(session: ActiveRemoteSession): void {
+    session.workspaceListSyncGen += 1;
+    session.bridgeCleanup?.();
+    session.bridgeCleanup = null;
+    session.controllerListeners.clear();
     session.client?.dispose();
     session.client = null;
     session.protocol?.dispose();

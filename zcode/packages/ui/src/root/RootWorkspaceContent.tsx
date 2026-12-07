@@ -45,6 +45,7 @@ interface RootWorkspaceContentProps {
   isDesktop?: RootProps["isDesktop"];
   isMacDesktop?: RootProps["isMacDesktop"];
   isWindowsDesktop?: RootProps["isWindowsDesktop"];
+  isRemoteDesktopMode?: RootProps["isRemoteDesktopMode"];
   supportsEmbeddedBrowser: NonNullable<RootProps["supportsEmbeddedBrowser"]>;
   windowsWindowControlsRightPaddingPx?: number;
 }
@@ -83,6 +84,7 @@ export function RootWorkspaceContent({
   isDesktop,
   isMacDesktop,
   isWindowsDesktop,
+  isRemoteDesktopMode,
   supportsEmbeddedBrowser,
   windowsWindowControlsRightPaddingPx,
 }: RootWorkspaceContentProps) {
@@ -171,6 +173,7 @@ export function RootWorkspaceContent({
                 isDesktop={isDesktop}
                 isMacDesktop={isMacDesktop}
                 isWindowsDesktop={isWindowsDesktop}
+                isRemoteDesktopMode={isRemoteDesktopMode}
                 supportsEmbeddedBrowser={supportsEmbeddedBrowser}
               />
             </ScopedErrorBoundary>

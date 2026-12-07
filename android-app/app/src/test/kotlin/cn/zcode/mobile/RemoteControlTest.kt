@@ -25,7 +25,7 @@ class RemoteControlTest {
     }
 
     private val sampleV4Url =
-        "https://zcode.z.ai/remote/v4?sid=d_5L3U7t2bVgyGoM3k5maYd5&mid=64e6cbfb-d887-4f55-840b-0e57a4b0c86f&name=HUAWEI-Matebook-E-go&app_version=4.0.0"
+        "https://zcode.z.ai/remote/v4?sid=d_mock_session_1234567890&mid=00000000-0000-4000-8000-000000000001&name=Mock-Desktop-PC&app_version=4.0.0"
 
     @Test
     fun urlPolicyAcceptsOfficialRemoteAndRejectsUntrusted() {
@@ -41,9 +41,9 @@ class RemoteControlTest {
         assertFalse(RemoteControlUrlPolicy.isTrustedRemoteControlUrl("https://zcode.z.ai/remote/../coding-plan"))
         assertFalse(RemoteControlUrlPolicy.isTrustedRemoteControlUrl("https://u:p@zcode.z.ai/remote/v4"))
 
-        assertEquals("HUAWEI-Matebook-E-go", RemoteControlUrlPolicy.extractDeviceTitle(sampleV4Url))
+        assertEquals("Mock-Desktop-PC", RemoteControlUrlPolicy.extractDeviceTitle(sampleV4Url))
         val redacted = RemoteControlUrlPolicy.redactUrl(sampleV4Url)
-        assertFalse("脱敏结果不应包含原始 sid", redacted.contains("d_5L3U7t2bVgyGoM3k5maYd5"))
+        assertFalse("脱敏结果不应包含原始 sid", redacted.contains("d_mock_session_1234567890"))
     }
 
     @Test

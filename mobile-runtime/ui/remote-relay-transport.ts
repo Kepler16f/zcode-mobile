@@ -216,6 +216,23 @@ export interface RemoteWorkspaceEntry {
   lastConnectionError?: string;
 }
 
+export interface RemoteTaskEntry {
+  taskId: string;
+  title: string;
+  workspacePath: string;
+  workspaceIdentity?: string;
+  remoteSessionId?: string;
+  workspaceLabel?: string;
+  workspaceKind?: "local" | "remote";
+  createdAt: number;
+  updatedAt: number;
+  provider?: string;
+  unreadAt?: number;
+  displayStatus?: "idle" | "running" | "completed" | "error";
+  pinned?: boolean;
+  archived?: boolean;
+}
+
 export interface RemoteViewState {
   activeWorkspaceKey?: string;
   activeTaskId?: string;
@@ -226,6 +243,7 @@ export interface RemoteBootstrapResult {
   windowControlSessionId: string;
   desktopAppVersion?: string;
   workspaces: RemoteWorkspaceEntry[];
+  tasks?: RemoteTaskEntry[];
   initialViewState?: RemoteViewState;
   mobileViewState?: RemoteViewState;
   mobileTaskViewEpoch?: string;
@@ -233,6 +251,7 @@ export interface RemoteBootstrapResult {
 
 export interface RemoteWorkspaceListResult {
   workspaces: RemoteWorkspaceEntry[];
+  tasks?: RemoteTaskEntry[];
   activeWorkspaceKey?: string;
   activeTaskId?: string;
 }

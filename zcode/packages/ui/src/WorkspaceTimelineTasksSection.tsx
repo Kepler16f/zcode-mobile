@@ -47,6 +47,7 @@ export function WorkspaceTimelineTasksSection({
   groupByDate = true,
   taskRowVariant = "timeline",
   emptyMessage,
+  isRemoteDesktopMode = false,
   onSelectTask,
 }: {
   workspaceTabs: WorkspaceTabState[];
@@ -57,6 +58,7 @@ export function WorkspaceTimelineTasksSection({
   groupByDate?: boolean;
   taskRowVariant?: "default" | "timeline";
   emptyMessage?: string;
+  isRemoteDesktopMode?: boolean;
   onSelectTask: (
     targetWorkspacePath: string,
     taskId: string,
@@ -68,6 +70,7 @@ export function WorkspaceTimelineTasksSection({
   const baseServices = useBaseWorkspaceServices();
   const scopedWorkspaceTabs = useLocalWorkspaceScopes({
     workspaceTabs,
+    includeRemoteDesktopScopes: isRemoteDesktopMode,
   });
   const sessionsById = useRemoteWorkspaceSessionStore((state) => state.sessionsById);
   const sessionIdByWorkspaceIdentity = useRemoteWorkspaceSessionStore(
@@ -158,14 +161,17 @@ export function WorkspaceTimelineTasksSection({
     (state) => state.hasMoreByWorkspaceKey,
   );
   const remoteWorkspaceKeys = useMemo(
-    () => [
-      ...new Set(
-        workspaceTabs
-          .filter((tab) => tab.workspaceIdentity || tab.remoteTarget || tab.remoteSessionId)
-          .map((tab) => buildTaskWorkspaceKey(tab.workspacePath, tab.workspaceIdentity)),
-      ),
-    ],
-    [workspaceTabs],
+    () =>
+      isRemoteDesktopMode
+        ? []
+        : [
+            ...new Set(
+              workspaceTabs
+                .filter((tab) => tab.workspaceIdentity || tab.remoteTarget || tab.remoteSessionId)
+                .map((tab) => buildTaskWorkspaceKey(tab.workspacePath, tab.workspaceIdentity)),
+            ),
+          ],
+    [isRemoteDesktopMode, workspaceTabs],
   );
   const remoteItems = useMemo(() => {
     return remoteWorkspaceKeys.flatMap(

@@ -83,7 +83,7 @@ const mod = await importTsModule("zcode/packages/ui/src/settings/mobileRemoteCon
 
 // 2. URL 白名单与真实 4.0.0 远控链接解析
 const realV4Url =
-  "https://zcode.z.ai/remote/v4?sid=d_5L3U7t2bVgyGoM3k5maYd5&mid=64e6cbfb-d887-4f55-840b-0e57a4b0c86f&name=HUAWEI-Matebook-E-go&app_version=4.0.0";
+  "https://zcode.z.ai/remote/v4?sid=d_mock_session_1234567890&mid=00000000-0000-4000-8000-000000000001&name=Mock-Desktop-PC&app_version=4.0.0";
 
 assert.equal(mod.isTrustedRemoteControlUrl(realV4Url), true);
 assert.equal(mod.isTrustedRemoteControlUrl("https://zcode.z.ai/remote"), true);
@@ -106,11 +106,11 @@ for (const bad of [
 
 const parsed = mod.parseRemoteControlDevice(realV4Url);
 assert.ok(parsed);
-assert.equal(parsed.name, "HUAWEI-Matebook-E-go");
-assert.equal(parsed.mid, "64e6cbfb-d887-4f55-840b-0e57a4b0c86f");
+assert.equal(parsed.name, "Mock-Desktop-PC");
+assert.equal(parsed.mid, "00000000-0000-4000-8000-000000000001");
 assert.equal(parsed.appVersion, "4.0.0");
 assert.equal(parsed.hasSessionId, true);
-assert.ok(!parsed.redactedUrl.includes("d_5L3U7t2bVgyGoM3k5maYd5"), "脱敏 URL 不得泄露 sid");
+assert.ok(!parsed.redactedUrl.includes("d_mock_session_1234567890"), "脱敏 URL 不得泄露 sid");
 assert.ok(parsed.redactedUrl.includes("sid=%2A%2A%2A") || parsed.redactedUrl.includes("sid=***"));
 
 // 3. 无桥降级：明确报错而非抛出未捕获异常
@@ -188,15 +188,15 @@ const goodOpen = await mod.openRemoteControlSession({
 assert.equal(goodOpen.ok, true);
 assert.equal(openedRequests.length, 1);
 assert.equal(openedRequests[0].url, realV4Url);
-assert.equal(openedRequests[0].title, "HUAWEI-Matebook-E-go");
+assert.equal(openedRequests[0].title, "Mock-Desktop-PC");
 assert.equal(openedRequests[0].dark, true);
 assert.ok(openedRequests[0].script.includes(sampleJwt));
 assert.ok(openedRequests[0].script.includes("oauth:bigmodel:user_info"));
 assert.ok(openedRequests[0].script.includes("zcode-theme"));
 
 const rawLocal = storage.get("zcode-mobile.remote-devices.v1") ?? "";
-assert.ok(rawLocal.includes("HUAWEI-Matebook-E-go"));
-assert.ok(!rawLocal.includes("d_5L3U7t2bVgyGoM3k5maYd5"), "localStorage 不得明文保存 sid");
+assert.ok(rawLocal.includes("Mock-Desktop-PC"));
+assert.ok(!rawLocal.includes("d_mock_session_1234567890"), "localStorage 不得明文保存 sid");
 const loadedUrl = await mod.loadRememberedRemoteUrl(credentialService, parsed.key);
 assert.equal(loadedUrl, realV4Url);
 
@@ -302,9 +302,9 @@ const mockApiClient = {
           data: [
             {
               device_sid: "d_rot_new_1",
-              device_mid: "64e6cbfb-d887-4f55-840b-0e57a4b0c86f",
+              device_mid: "00000000-0000-4000-8000-000000000001",
               online: true,
-              meta: { name: "HUAWEI-Matebook-E-go", version: "4.0.0", platform: "win32" },
+              meta: { name: "Mock-Desktop-PC", version: "4.0.0", platform: "win32" },
             },
           ],
         }),
@@ -433,6 +433,121 @@ class MockRelayWebSocket {
             },
           },
         });
+      } else if (p.zcode_type === "workspace-list-request") {
+        const now = Date.now();
+        this.emitJson({
+          type: "data",
+          payload: {
+            zcode_type: "workspace-list-response",
+            requestId: p.requestId,
+            result: {
+              workspaces: [
+                {
+                  workspacePath: "C:\\Users\\Demo\\.zcode\\workspace\\default",
+                  label: "default",
+                  kind: "local",
+                  connectionState: "connected",
+                },
+                {
+                  workspacePath: "D:\\Projects\\Demo",
+                  label: "Demo",
+                  kind: "local",
+                  connectionState: "connected",
+                },
+                {
+                  workspacePath: "D:\\Projects\\SecondApp",
+                  label: "SecondApp",
+                  kind: "local",
+                  connectionState: "connected",
+                },
+                {
+                  workspacePath: "/home/dev/wsl-repo",
+                  workspaceIdentity: "wsl:Ubuntu:/home/dev/wsl-repo",
+                  remoteSessionId: "wsl-sess-1",
+                  label: "wsl-repo",
+                  kind: "remote",
+                  connectionState: "connected",
+                },
+              ],
+              tasks: [
+                {
+                  taskId: "conv-1",
+                  title: "独立日常对话任务",
+                  workspacePath: "C:\\Users\\Demo\\.zcode\\workspace\\default",
+                  workspaceLabel: "default",
+                  workspaceKind: "local",
+                  createdAt: now - 5000,
+                  updatedAt: now - 1000,
+                  displayStatus: "idle",
+                },
+                {
+                  taskId: "task-42",
+                  title: "Demo 项目主任务",
+                  workspacePath: "D:\\Projects\\Demo",
+                  workspaceLabel: "Demo",
+                  workspaceKind: "local",
+                  createdAt: now - 4000,
+                  updatedAt: now - 2000,
+                  displayStatus: "completed",
+                },
+                {
+                  taskId: "demo-pin",
+                  title: "Demo 置顶任务",
+                  workspacePath: "D:\\Projects\\Demo",
+                  workspaceLabel: "Demo",
+                  workspaceKind: "local",
+                  createdAt: now - 3000,
+                  updatedAt: now - 1500,
+                  pinned: true,
+                  displayStatus: "idle",
+                },
+                {
+                  taskId: "demo-arch",
+                  title: "Demo 已归档任务",
+                  workspacePath: "D:\\Projects\\Demo",
+                  workspaceLabel: "Demo",
+                  workspaceKind: "local",
+                  createdAt: now - 8000,
+                  updatedAt: now - 6000,
+                  archived: true,
+                  displayStatus: "completed",
+                },
+                {
+                  taskId: "second-1",
+                  title: "SecondApp 任务",
+                  workspacePath: "D:\\Projects\\SecondApp",
+                  workspaceLabel: "SecondApp",
+                  workspaceKind: "local",
+                  createdAt: now - 3500,
+                  updatedAt: now - 1200,
+                  displayStatus: "idle",
+                },
+                {
+                  taskId: "wsl-1",
+                  title: "WSL 远端项目任务",
+                  workspacePath: "/home/dev/wsl-repo",
+                  workspaceIdentity: "wsl:Ubuntu:/home/dev/wsl-repo",
+                  remoteSessionId: "wsl-sess-1",
+                  workspaceLabel: "wsl-repo",
+                  workspaceKind: "remote",
+                  createdAt: now - 2500,
+                  updatedAt: now - 900,
+                  displayStatus: "running",
+                },
+                {
+                  taskId: "orphan-1",
+                  title: "仅出现在任务快照里的项目任务",
+                  workspacePath: "D:\\Projects\\FromTasksOnly",
+                  workspaceLabel: "FromTasksOnly",
+                  workspaceKind: "local",
+                  createdAt: now - 2200,
+                  updatedAt: now - 800,
+                  displayStatus: "idle",
+                },
+              ],
+            },
+          },
+        });
       }
     }
   }
@@ -446,7 +561,7 @@ class MockRelayWebSocket {
 assert.equal(relayMod.DEFAULT_RELAY_WS_URL, "wss://zcode.z.ai/api/v1/remote/ws2");
 const relayClient = new relayMod.RemoteRelayClient({
   deviceSid: "d_rot_new_1",
-  deviceMid: "64e6cbfb-d887-4f55-840b-0e57a4b0c86f",
+  deviceMid: "00000000-0000-4000-8000-000000000001",
   getToken: async () => "relay-ephemeral-token",
   WebSocketCtor: MockRelayWebSocket,
 });
@@ -531,11 +646,15 @@ await mgr.refreshAccountDevices();
 let snap = mgr.getSnapshot();
 assert.equal(snap.needsLocalLogin, false, "已存在本地 zcodejwttoken 不应要求登录");
 assert.equal(snap.devices.length, 1);
-assert.equal(snap.devices[0].name, "HUAWEI-Matebook-E-go");
+assert.equal(snap.devices[0].name, "Mock-Desktop-PC");
 assert.equal(snap.devices[0].online, true);
 
 await mgr.connectDevice(snap.devices[0].key);
-await waitUntil(() => Boolean(mgr.getActiveRenderBundle()?.bridge), 2000, "remote bridge ready");
+await waitUntil(
+  () => (mgr.getActiveRenderBundle()?.workspaces.length ?? 0) >= 5,
+  2000,
+  "remote bridge + workspace-list-response hydrated",
+);
 snap = mgr.getSnapshot();
 assert.equal(snap.activeMode, "remote");
 assert.equal(snap.activeStatus, "paired");
@@ -556,8 +675,114 @@ assert.equal(
   "conversation",
   "桌面端未标注 workspacePurpose 的 .zcode/workspace/default 必须自动归一为 conversation 任务工作区",
 );
-const projectWs = bundle.workspaces.find((w) => w.label === "Demo");
-assert.notEqual(projectWs?.workspacePurpose, "conversation", "普通项目目录不应被归为 conversation");
+const projectWorkspaces = bundle.workspaces.filter((w) => w.workspacePurpose !== "conversation");
+assert.deepEqual(
+  projectWorkspaces.map((w) => w.label),
+  ["Demo", "SecondApp", "wsl-repo"],
+  "旧桥接只展示桌面明确列出的项目；任务自己的目录不能凭空变成项目",
+);
+
+// 严格校验跨工作区任务与项目隔离：任务区只返回 default 对话任务，置顶/归档/非桥接项目互不串读
+const convList = await bundle.services.windowControllerService.listTaskList({
+  kind: "timeline",
+  workspaceScopes: [{ workspacePath: "C:\\Users\\Demo\\.zcode\\workspace\\default" }],
+  sortBy: "updated",
+});
+assert.deepEqual(
+  convList.items.map((t) => t.taskId),
+  ["conv-1"],
+  "任务区只能包含对话工作区任务，不得混入当前桥接项目任务",
+);
+
+const secondProjList = await bundle.services.zcodeTaskService.listTasks({
+  workspacePath: "D:\\Projects\\SecondApp",
+});
+assert.deepEqual(
+  secondProjList.map((t) => t.taskId),
+  ["second-1"],
+  "非桥接桌面项目应从 workspace-list 快照返回自身任务",
+);
+
+const wslProjList = await bundle.services.zcodeTaskService.listTasks({
+  workspacePath: "/home/dev/wsl-repo",
+  workspaceIdentity: "wsl:Ubuntu:/home/dev/wsl-repo",
+});
+assert.deepEqual(
+  wslProjList.map((t) => t.taskId),
+  ["wsl-1"],
+  "桌面上的 WSL/SSH 远端项目应准确返回自身任务",
+);
+
+const pinnedAll = await bundle.services.windowControllerService.listTaskList({
+  kind: "pinned",
+  workspaceScopes: bundle.workspaces.map((w) => ({
+    workspacePath: w.workspacePath,
+    ...(w.workspaceIdentity ? { workspaceIdentity: w.workspaceIdentity } : {}),
+  })),
+  sortBy: "updated",
+});
+assert.ok(
+  pinnedAll.items.every((t) => t.taskId !== "conv-1" && t.taskId !== "second-1" && t.taskId !== "wsl-1"),
+  "置顶列表不得混入未置顶任务",
+);
+
+const archivedNonBridged = await bundle.services.zcodeTaskService.listArchivedTasks({
+  workspacePath: "D:\\Projects\\SecondApp",
+});
+assert.deepEqual(archivedNonBridged, [], "非桥接项目无归档任务时应返回空数组而不抛错");
+
+const nonBridgedIdxAck = await bundle.services.zcodeAgentService.subscribeSessionsIndexV4({
+  workspacePath: "D:\\Projects\\SecondApp",
+});
+assert.ok(nonBridgedIdxAck?.ack?.subscriptionId, "非桥接项目订阅 sessions-index 应安全返回 no-op ack");
+
+// 验证 workspace-list-updated 实时推送新增项目并通知 Controller 订阅者
+let controllerFrames = 0;
+const ctrlSub = bundle.services.windowControllerService.onDynamicControllerFrame()(() => {
+  controllerFrames += 1;
+});
+await bundle.services.windowControllerService.subscribeControllerV4({
+  topic: "controller.tasks-index",
+  visibility: "foreground",
+});
+await waitUntil(() => controllerFrames >= 1, 1000, "initial controller snapshot frame");
+const prevFrames = controllerFrames;
+const mgrWsLive = MockRelayWebSocket.instances[0];
+mgrWsLive.emitJson({
+  type: "data",
+  payload: {
+    zcode_type: "workspace-list-updated",
+    result: {
+      workspaces: [
+        ...bundle.workspaces,
+        {
+          workspacePath: "D:\\Projects\\LiveAdded",
+          label: "LiveAdded",
+          kind: "local",
+          connectionState: "connected",
+        },
+      ],
+      tasks: [
+        {
+          taskId: "live-1",
+          title: "新增项目实时任务",
+          workspacePath: "D:\\Projects\\LiveAdded",
+          workspaceLabel: "LiveAdded",
+          workspaceKind: "local",
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          displayStatus: "idle",
+        },
+      ],
+    },
+  },
+});
+await waitUntil(
+  () => controllerFrames > prevFrames && mgr.getActiveRenderBundle()?.workspaces.some((w) => w.label === "LiveAdded"),
+  1000,
+  "workspace-list-updated reflected in workspaces and controller frames",
+);
+ctrlSub.dispose();
 // 未桥接可选服务面上的订阅与缺失方法调用应安全降级，不得抛错打崩远程界面
 const unsubOptional = bundle.services.hooksService?.onDidChange?.(() => {});
 assert.equal(typeof unsubOptional?.dispose, "function");
@@ -589,7 +814,7 @@ assert.equal(
 
 // localStorage v2 不得泄密 sid
 const persistedV2 = storage.get("zcode-mobile.remote-devices.v2") ?? "";
-assert.ok(persistedV2.includes("HUAWEI-Matebook-E-go"));
+assert.ok(persistedV2.includes("Mock-Desktop-PC"));
 assert.ok(!persistedV2.includes("d_rot_new_1"), "v2 设备列表不得泄漏 device_sid");
 
 // 切回本机：仅切换 activeMode，桌面会话保持 paired
@@ -599,7 +824,7 @@ assert.equal(mgr.getActiveRenderBundle(), null);
 assert.equal(mgr.getSnapshot().devices[0].status, "paired", "切回本机后应保持远程桌面持久连接");
 
 // 模拟桌面重启更换 sid 时的 mid 自动换新恢复
-keystore.set("mobile:remote-control:sid:mid:64e6cbfb-d887-4f55-840b-0e57a4b0c86f", "d_stale_old");
+keystore.set("mobile:remote-control:sid:mid:00000000-0000-4000-8000-000000000001", "d_stale_old");
 const mgrRotate = new mgrMod.MobileRemoteDesktopManager({
   apiClient: mockApiClient,
   credentialService,
@@ -613,29 +838,140 @@ const mgrRotate = new mgrMod.MobileRemoteDesktopManager({
   WebSocketCtor: MockRelayWebSocket,
 });
 await mgrRotate.connectByUrl(
-  "https://zcode.z.ai/remote/v4?sid=d_stale_old&mid=64e6cbfb-d887-4f55-840b-0e57a4b0c86f&name=HUAWEI-Matebook-E-go&app_version=4.0.0",
+  "https://zcode.z.ai/remote/v4?sid=d_stale_old&mid=00000000-0000-4000-8000-000000000001&name=Mock-Desktop-PC&app_version=4.0.0",
 );
 await waitUntil(() => mgrRotate.getSnapshot().activeStatus === "paired" && Boolean(mgrRotate.getActiveRenderBundle()?.bridge), 2000, "rotated session paired");
 assert.equal(mgrRotate.getSnapshot().activeStatus, "paired", "旧 sid 失效后应按 mid 自动换新重连");
 assert.equal(
-  keystore.get("mobile:remote-control:sid:mid:64e6cbfb-d887-4f55-840b-0e57a4b0c86f"),
+  keystore.get("mobile:remote-control:sid:mid:00000000-0000-4000-8000-000000000001"),
   "d_rot_new_1",
   "换新后的 sid 应回写 Keystore",
 );
 
 // 删除已连接过的账号同步设备后，再次刷新不得死灰复燃；重新扫码后可恢复
-const devKeyToDelete = "mid:64e6cbfb-d887-4f55-840b-0e57a4b0c86f";
+const devKeyToDelete = "mid:00000000-0000-4000-8000-000000000001";
 await mgrRotate.removeSavedDevice(devKeyToDelete);
 assert.equal(mgrRotate.getSnapshot().devices.length, 0, "删除后应立即从列表移除");
 await mgrRotate.refreshAccountDevices();
 assert.equal(mgrRotate.getSnapshot().devices.length, 0, "刷新账号设备后已删除设备不得重新冒出");
 await mgrRotate.connectByUrl(
-  "https://zcode.z.ai/remote/v4?sid=d_rot_new_1&mid=64e6cbfb-d887-4f55-840b-0e57a4b0c86f&name=HUAWEI-Matebook-E-go&app_version=4.0.0",
+  "https://zcode.z.ai/remote/v4?sid=d_rot_new_1&mid=00000000-0000-4000-8000-000000000001&name=Mock-Desktop-PC&app_version=4.0.0",
 );
 assert.equal(mgrRotate.getSnapshot().devices.length, 1, "重新扫码后应解除隐藏并恢复设备");
 
 mgr.dispose();
 mgrRotate.dispose();
+
+// 新版桌面仅在 workspace-list 返回当前任务目录，项目与任务归属必须经真实 RPC 通道装配。
+const { ChannelServer, Emitter, Event, ProxyChannel } = await importTsModule("zcode/packages/rpc/src/index.ts");
+const projectChanges = new Emitter();
+let currentTree = {
+  projects: [
+    { id: "project-a", hostId: "local", name: "真实项目 A" },
+    { id: "project-b", hostId: "local", name: "无任务项目 B", roots: [] },
+    { id: "project-c", hostId: "local", name: "未打开项目 C" },
+  ],
+  tasks: [
+    { taskId: "unassigned", hostId: "local", projectId: null, title: "独立任务", workspacePath: "D:\\task-worktree" },
+    { taskId: "owned", hostId: "local", projectId: "project-a", title: "项目任务", workspacePath: "D:\\task-worktree" },
+  ],
+};
+const memberDirectory = {
+  hosts: [{ id: "source-a" }, { id: "source-offline" }],
+  entries: [
+    { id: "old-entry", hostId: "source-a", projectId: null, name: "旧目录", legacyWorkspace: { workspacePath: "/source/project" } },
+    { id: "offline-entry", hostId: "source-offline", projectId: "offline-project", name: "离线项目" },
+  ],
+};
+const memberTree = {
+  projects: [{ id: "project-a", hostId: "source-a", name: "远端同 ID 项目", roots: [{ rootPath: "/source/project" }] }],
+  tasks: [{ taskId: "source-task", hostId: "source-a", projectId: null, title: "远端独立任务", workspacePath: "/source/default" }],
+};
+
+class DirectoryRelayWebSocket extends MockRelayWebSocket {
+  send(raw) {
+    const msg = JSON.parse(raw);
+    const payload = msg.payload;
+    if (payload && this.peer?.acceptPayload(payload)) return;
+    if (payload?.zcode_type !== "workspace-bridge-open") {
+      if (payload?.zcode_type === "workspace-list-request") {
+        this.emitJson({ type: "data", payload: {
+          zcode_type: "workspace-list-response",
+          requestId: payload.requestId,
+          result: { workspaces: [
+            { workspacePath: "D:\\Projects\\Demo", label: "task-tab-1", kind: "local" },
+            { workspacePath: "D:\\task-worktree", label: "task-tab-2", kind: "local" },
+          ] },
+        } });
+      } else super.send(raw);
+      return;
+    }
+    super.send(raw);
+    this.host?.dispose();
+    this.peer?.dispose();
+    this.peer = new rpcMod.RemoteRelayRpcProtocol({
+      bridgeSessionId: payload.bridgeSessionId,
+      bridgeGeneration: payload.bridgeGeneration,
+      sendFrame: (frame) => {
+        queueMicrotask(() => this.emitJson({ type: "data", payload: frame }));
+        return true;
+      },
+    });
+    this.host = new ChannelServer(this.peer.protocol, "", 10);
+    this.host.registerChannel("project", ProxyChannel.fromService({ async readTree(input) {
+      if (input?.hostId === "source-offline") throw new Error("offline");
+      return input?.hostId === "source-a" ? memberTree : currentTree;
+    } }));
+    this.host.registerChannel("remote-projects", ProxyChannel.fromService({ async readDirectory() { return memberDirectory; } }));
+    this.host.registerChannel("broadcast", ProxyChannel.fromService({ onMessage: projectChanges.event }));
+    this.host.registerChannel("zcode-task", ProxyChannel.fromService({ onDynamicWorkspaceEvent: () => Event.None }));
+    this.host.registerChannel("file", ProxyChannel.fromService({ async ensureConversationWorkspace() { return { path: "D:\\task-worktree" }; } }));
+    this.host.registerChannel("setting", ProxyChannel.fromService({ async get() { return {}; } }));
+  }
+
+  close(...args) {
+    this.host?.dispose();
+    this.peer?.dispose();
+    super.close(...args);
+  }
+}
+
+const directoryManager = new mgrMod.MobileRemoteDesktopManager({
+  apiClient: mockApiClient,
+  credentialService,
+  oauthService: null,
+  localPlatform: {},
+  deviceId: "directory-fixture",
+  WebSocketCtor: DirectoryRelayWebSocket,
+});
+try {
+  await directoryManager.connectByUrl(realV4Url);
+  await waitUntil(() => directoryManager.getSnapshot().projectDirectory?.projects.length === 5, 2000, "modern project directory");
+  const directory = directoryManager.getSnapshot().projectDirectory;
+  assert.deepEqual(directory.projects.map((p) => [p.hostId, p.id]), [
+    ["local", "project-a"], ["local", "project-b"], ["local", "project-c"],
+    ["source-a", "project-a"], ["source-offline", "offline-project"],
+  ]);
+  assert.equal(directory.projects.find((p) => p.hostId === "source-offline").offline, true);
+  assert.deepEqual(directory.tasks.map((t) => [t.taskId, t.projectId]), [
+    ["unassigned", null], ["owned", "project-a"], ["source-task", null],
+  ]);
+  const directorySocket = MockRelayWebSocket.instances.findLast((ws) => ws instanceof DirectoryRelayWebSocket);
+  await directoryManager.openRemoteProjectTarget({ projectId: "project-b", hostId: "local" });
+  const projectRequest = directorySocket.sentMessages.findLast((m) => m.payload?.project)?.payload;
+  assert.deepEqual(projectRequest.project, { projectId: "project-b", hostId: "local" });
+  await directoryManager.openRemoteProjectTarget(directory.tasks[0]);
+  const taskRequest = directorySocket.sentMessages.findLast((m) => m.payload?.taskHostId)?.payload;
+  assert.equal(taskRequest.taskId, "unassigned");
+  assert.equal(taskRequest.workspaceKey, directory.tasks[0].workspacePath);
+  const updatedProject = { id: "project-d", hostId: "local", name: "新项目 D" };
+  currentTree = { ...currentTree, projects: [...currentTree.projects, updatedProject] };
+  projectChanges.fire({ channel: "state:projects" });
+  await waitUntil(() => directoryManager.getSnapshot().projectDirectory?.projects.length === 6, 2000, "live project directory");
+} finally {
+  directoryManager.dispose();
+  projectChanges.dispose();
+}
 
 // 8b. 验证 Android 原生 WebSocket 桥适配器（绕过 WebView Origin 403）
 const wsBridgeLog = [];

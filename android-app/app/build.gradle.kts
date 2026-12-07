@@ -21,10 +21,17 @@ val appVersion = suppliedAppVersion ?: "0.8.1"
 val versionMatch = Regex("^(0|[1-9][0-9]{0,2})\\.(0|[1-9][0-9]{0,2})\\.(0|[1-9][0-9]{0,2})(?:[_-][A-Za-z0-9][A-Za-z0-9._-]*)?$")
     .matchEntire(appVersion)
     ?: throw GradleException("版本号必须是三段数字（可选 _dev1 等后缀），例如 -PappVersion=0.8.1 或 1.0.0_dev1")
-val computedVersionCode =
+val legacyVersionCode =
     versionMatch.groupValues[1].toInt() * 1_000_000 +
         versionMatch.groupValues[2].toInt() * 1_000 +
         versionMatch.groupValues[3].toInt()
+val suppliedBuildNumber = providers.gradleProperty("appBuildNumber").orNull
+// 旧公式只使用 versionName 的三段，同名重打始终得到相同的 versionCode。
+// 本地交付由 build-android.ps1 预留独立构建号，CI 可继续使用固定值。
+val computedVersionCode = suppliedBuildNumber?.let {
+    it.toIntOrNull()?.takeIf { code -> code in 74..2_100_000_000 }
+        ?: throw GradleException("-PappBuildNumber 必须是 74 到 2100000000 之间的整数")
+} ?: legacyVersionCode
 if (computedVersionCode <= 73) throw GradleException("Android versionCode 必须大于之前发布的 73")
 var releaseSigningConfigured = false
 
@@ -296,8 +303,12 @@ gradle.taskGraph.whenReady {
     if (!releaseSigningConfigured && allTasks.any { it.name == "packageRelease" || it.name == "validateSigningRelease" }) {
         throw GradleException("缺少正式签名材料 keystore/keystore.properties，不能构建 release")
     }
-    if (suppliedAppVersion == null && allTasks.any { it.name == "packageDebug" || it.name == "packageRelease" }) {
+    val packagesApk = allTasks.any { it.name == "packageDebug" || it.name == "packageRelease" }
+    if (suppliedAppVersion == null && packagesApk) {
         throw GradleException("请先询问用户本次版本号，再用 -PappVersion=版本号 构建 APK")
+    }
+    if (packagesApk && !System.getenv("CI").equals("true", ignoreCase = true) && suppliedBuildNumber == null) {
+        throw GradleException("本地打包请通过 mobile-runtime/build/build-android.ps1 预留递增构建号")
     }
 }
 

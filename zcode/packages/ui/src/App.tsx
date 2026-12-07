@@ -121,6 +121,7 @@ export function App({
   isDesktop,
   isMacDesktop,
   isWindowsDesktop,
+  isRemoteDesktopMode = false,
   supportsEmbeddedBrowser: explicitSupportsEmbeddedBrowser,
 }: AppProps) {
   // 展示 label 统一从快捷键生效表取（用户改键后 tooltip 同步更新），不再硬编码键位。
@@ -1165,6 +1166,7 @@ export function App({
         isDesktop={isDesktop}
         isMacDesktop={isMacDesktop}
         isWindowsDesktop={isWindowsDesktop}
+        isRemoteDesktopMode={isRemoteDesktopMode}
         workspaceShellZCodeState={workspaceShellZCodeState}
         theme={theme}
         isMacFullscreen={isMacFullscreen}

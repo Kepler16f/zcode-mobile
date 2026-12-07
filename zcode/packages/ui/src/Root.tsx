@@ -36,7 +36,7 @@ import {
 } from "@/lib/rootStartupGate.js";
 import { StoreProvider, useZCodeStore } from "@/store/StoreProvider.js";
 import { setMcpStorePlatform } from "@/store/mcpStore.js";
-import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
+import { selectWorkspaceZCodeState, useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import { TabStoreProvider, useTabStore, useTabStoreApi } from "@/store/TabStoreProvider.js";
 import { isSettingsTab, isWorkspaceTab, type WorkspaceTabState } from "@/store/tabStore.js";
 import { logger } from "@/logger.js";
@@ -56,7 +56,13 @@ import { useDesktopNativeThemeSync } from "@/root/useDesktopNativeThemeSync.js";
 import { useRootPlatformEffects } from "@/root/useRootPlatformEffects.js";
 import { useRootWorkspaceActions } from "@/root/useRootWorkspaceActions.js";
 import { useBotBroadcastEffects } from "@/root/useBotBroadcastEffects.js";
-import { registerBaseWorkspaceServices } from "@/store/remoteWorkspaceSessionStore.js";
+import {
+  bindRemoteWorkspaceIdentity,
+  bindRemoteWorkspacePath,
+  registerBaseWorkspaceServices,
+  registerRemoteWorkspaceSession,
+  unregisterRemoteWorkspaceSession,
+} from "@/store/remoteWorkspaceSessionStore.js";
 import type { RootProps } from "@/root/types.js";
 import { DiffsWorkerPoolProvider } from "@/root/DiffsWorkerPoolProvider.js";
 import { useGlobalTaskList } from "@/hooks/useGlobalTaskList.js";
@@ -787,6 +793,7 @@ function RootInner({
   });
 
   useRemoteWorkspaceTabLifecycle({
+    enabled: !isRemoteDesktopMode,
     tabs,
     activeWorkspaceTab,
     platform,
@@ -794,11 +801,76 @@ function RootInner({
   });
 
   useEffect(() => {
+    if (!isRemoteDesktopMode) {
+      return;
+    }
+    const registeredSessionIds: string[] = [];
+    const registerEntry = (entry: {
+      workspacePath: string;
+      workspaceIdentity?: string;
+      remoteSessionId?: string;
+    }) => {
+      const identity = entry.workspaceIdentity?.trim();
+      const explicitSessionId = entry.remoteSessionId?.trim();
+      if (!identity && !explicitSessionId) {
+        return;
+      }
+      const sessionId = explicitSessionId || `remote-desktop:${identity}`;
+      registerRemoteWorkspaceSession({
+        sessionId,
+        services,
+      });
+      registeredSessionIds.push(sessionId);
+      if (identity) {
+        bindRemoteWorkspaceIdentity(identity, sessionId);
+      }
+      if (entry.workspacePath) {
+        bindRemoteWorkspacePath(entry.workspacePath, sessionId);
+      }
+    };
+
+    for (const ws of remoteDesktopWorkspaces ?? []) {
+      registerEntry(ws);
+    }
+    if (initialWorkspaceAbsPath && initialWorkspaceIdentity) {
+      registerEntry({
+        workspacePath: initialWorkspaceAbsPath,
+        workspaceIdentity: initialWorkspaceIdentity,
+      });
+    }
+
+    return () => {
+      for (const sessionId of registeredSessionIds) {
+        unregisterRemoteWorkspaceSession(sessionId);
+      }
+    };
+  }, [
+    initialWorkspaceAbsPath,
+    initialWorkspaceIdentity,
+    isRemoteDesktopMode,
+    remoteDesktopWorkspaces,
+    services,
+  ]);
+
+  useEffect(() => {
     if (!isRemoteDesktopMode || !remoteDesktopWorkspaces?.length) {
       return;
     }
-    const { ensureWorkspaceTab } = tabStoreApi.getState();
-    for (const ws of remoteDesktopWorkspaces) {
+    const { ensureWorkspaceTab, closeTab } = tabStoreApi.getState();
+    const normalizeKey = (target: { workspacePath: string; workspaceIdentity?: string }) => {
+      const identity = target.workspaceIdentity?.trim();
+      if (identity) return identity;
+      const trimmed = target.workspacePath.trim().replace(/\\/g, "/");
+      const stripped =
+        trimmed.length > 1 && !/^[A-Za-z]:\/$/.test(trimmed)
+          ? trimmed.replace(/\/+$/, "")
+          : trimmed;
+      return /^[A-Za-z]:(?:\/|$)/.test(stripped) ? stripped.toLowerCase() : stripped;
+    };
+
+    // ensureWorkspaceTab 会头插新建 tab，这里逆序遍历以保留桌面端工作区顺序。
+    for (let i = remoteDesktopWorkspaces.length - 1; i >= 0; i -= 1) {
+      const ws = remoteDesktopWorkspaces[i]!;
       const effectivePurpose = resolveWorkspacePurpose({
         workspacePath: ws.workspacePath,
         workspacePurpose: ws.workspacePurpose,
@@ -809,7 +881,31 @@ function RootInner({
         ...(ws.remoteSessionId ? { remoteSessionId: ws.remoteSessionId } : {}),
       });
     }
-  }, [isRemoteDesktopMode, remoteDesktopWorkspaces, tabStoreApi]);
+
+    const expectedKeys = new Set(remoteDesktopWorkspaces.map((ws) => normalizeKey(ws)));
+    const bridgeKey = initialWorkspaceAbsPath
+      ? normalizeKey({
+          workspacePath: initialWorkspaceAbsPath,
+          workspaceIdentity: initialWorkspaceIdentity,
+        })
+      : "";
+    if (bridgeKey) {
+      expectedKeys.add(bridgeKey);
+    }
+    for (const tab of tabStoreApi.getState().tabs) {
+      if (!isWorkspaceTab(tab)) continue;
+      const tabKey = normalizeKey(tab);
+      if (!expectedKeys.has(tabKey)) {
+        closeTab(tab.id);
+      }
+    }
+  }, [
+    initialWorkspaceAbsPath,
+    initialWorkspaceIdentity,
+    isRemoteDesktopMode,
+    remoteDesktopWorkspaces,
+    tabStoreApi,
+  ]);
 
   const remoteWorkspaceSwitchDispatchedRef = useRef<string | null>(null);
   useEffect(() => {
@@ -819,13 +915,21 @@ function RootInner({
     const bridgeKey = initialWorkspaceIdentity?.trim() || initialWorkspaceAbsPath?.trim() || "";
     const activeKey = workspaceShellIdentity?.trim() || workspaceShellPath?.trim() || "";
     if (!bridgeKey || !activeKey || activeKey === bridgeKey) {
+      remoteWorkspaceSwitchDispatchedRef.current = null;
       return;
     }
     if (remoteWorkspaceSwitchDispatchedRef.current === activeKey) {
       return;
     }
     remoteWorkspaceSwitchDispatchedRef.current = activeKey;
-    const activeTaskId = useZCodeSessionStore.getState().workspaces[activeKey]?.activeTaskId ?? undefined;
+    const activeTaskId =
+      (workspaceShellPath
+        ? selectWorkspaceZCodeState(
+            useZCodeSessionStore.getState(),
+            workspaceShellPath,
+            workspaceShellIdentity ?? undefined,
+          ).activeTaskId
+        : null) ?? undefined;
     onRemoteDesktopSwitchWorkspace(activeKey, activeTaskId);
   }, [
     initialWorkspaceAbsPath,
@@ -1112,6 +1216,7 @@ function RootInner({
       isDesktop={isDesktop}
       isMacDesktop={isMacDesktop}
       isWindowsDesktop={isWindowsDesktop}
+      isRemoteDesktopMode={isRemoteDesktopMode}
       supportsEmbeddedBrowser={supportsEmbeddedBrowser}
     />
   );

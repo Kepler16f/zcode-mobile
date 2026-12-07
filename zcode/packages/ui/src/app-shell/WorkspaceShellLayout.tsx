@@ -226,6 +226,7 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
   isDesktop,
   isMacDesktop,
   isWindowsDesktop,
+  isRemoteDesktopMode = false,
   workspaceShellZCodeState,
   theme,
   isMacFullscreen,
@@ -1588,6 +1589,7 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
                     isDesktop={isDesktop}
                     isMacDesktop={isMacDesktop}
                     isWindowsDesktop={isWindowsDesktop}
+                    isRemoteDesktopMode={isRemoteDesktopMode}
                     isSidebarVisible={isSidebarVisible}
                     onToggleSidebar={handleToggleSidebar}
                     toggleSidebarShortcutLabel={toggleSidebarShortcutLabel}

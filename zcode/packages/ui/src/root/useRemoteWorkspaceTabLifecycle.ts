@@ -63,11 +63,13 @@ function collectClosedRemoteWorkspaceSessionIds(
 }
 
 export function useRemoteWorkspaceTabLifecycle({
+  enabled = true,
   tabs,
   activeWorkspaceTab,
   platform,
   onRemoteWorkspaceTabsClosed,
 }: {
+  enabled?: boolean;
   tabs: WindowTabState[];
   activeWorkspaceTab: WorkspaceTabState | null;
   platform: IPlatformService;
@@ -77,6 +79,11 @@ export function useRemoteWorkspaceTabLifecycle({
   const rememberedSessionIdsByWorkspaceKeyRef = useRef<Map<string, string>>(new Map());
 
   useEffect(() => {
+    if (!enabled) {
+      previousWorkspaceTabsRef.current = [];
+      rememberedSessionIdsByWorkspaceKeyRef.current.clear();
+      return;
+    }
     const previousWorkspaceTabs = previousWorkspaceTabsRef.current.filter(isWorkspaceTab);
     const nextWorkspaceTabs = tabs.filter(isWorkspaceTab);
     const closedRemoteWorkspaceKeys = collectClosedRemoteWorkspaceKeys(
@@ -193,10 +200,10 @@ export function useRemoteWorkspaceTabLifecycle({
     }
 
     previousWorkspaceTabsRef.current = nextWorkspaceTabs;
-  }, [onRemoteWorkspaceTabsClosed, platform, tabs]);
+  }, [enabled, onRemoteWorkspaceTabsClosed, platform, tabs]);
 
   useEffect(() => {
-    if (!activeWorkspaceTab?.remoteSessionId) {
+    if (!enabled || !activeWorkspaceTab?.remoteSessionId) {
       return;
     }
 
@@ -214,5 +221,6 @@ export function useRemoteWorkspaceTabLifecycle({
     activeWorkspaceTab?.remoteSessionId,
     activeWorkspaceTab?.workspaceIdentity,
     activeWorkspaceTab?.workspacePath,
+    enabled,
   ]);
 }

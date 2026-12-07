@@ -49,6 +49,7 @@ export function WorkspacePinnedTasksSection({
   activeWorkspaceIdentity,
   activeTaskId,
   taskSortBy,
+  isRemoteDesktopMode = false,
   onSelectTask,
   onOpenFileTree,
 }: {
@@ -57,6 +58,7 @@ export function WorkspacePinnedTasksSection({
   activeWorkspaceIdentity?: string;
   activeTaskId: string | null;
   taskSortBy: "created" | "updated";
+  isRemoteDesktopMode?: boolean;
   onSelectTask: (
     targetWorkspacePath: string,
     taskId: string,
@@ -74,6 +76,7 @@ export function WorkspacePinnedTasksSection({
   const baseServices = useBaseWorkspaceServices();
   const scopedWorkspaceTabs = useLocalWorkspaceScopes({
     workspaceTabs,
+    includeRemoteDesktopScopes: isRemoteDesktopMode,
   });
   const remoteSessionIdByWorkspaceIdentity = useRemoteWorkspaceSessionStore(
     (state) => state.sessionIdByWorkspaceIdentity,
@@ -125,6 +128,9 @@ export function WorkspacePinnedTasksSection({
     (state) => state.loadingByWorkspaceKey,
   );
   const remoteItems = useMemo(() => {
+    if (isRemoteDesktopMode) {
+      return [];
+    }
     const remoteWorkspaceKeys = new Set(
       workspaceTabs
         .filter((tab) => tab.workspaceIdentity || tab.remoteTarget || tab.remoteSessionId)
@@ -133,7 +139,7 @@ export function WorkspacePinnedTasksSection({
     return [...remoteWorkspaceKeys].flatMap(
       (workspaceKey) => remotePinnedItemsByWorkspaceKey[workspaceKey] ?? [],
     );
-  }, [remotePinnedItemsByWorkspaceKey, workspaceTabs]);
+  }, [isRemoteDesktopMode, remotePinnedItemsByWorkspaceKey, workspaceTabs]);
   const sortedItems = useMemo(() => {
     return [...localItems, ...remoteItems].sort((left, right) =>
       compareZCodeTaskListItems(left, right, taskSortBy),

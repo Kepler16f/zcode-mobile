@@ -1,10 +1,10 @@
 # Android 版本与安装包交付
 
-每次用户请求打包时先询问版本号，用户已明确指定的版本直接使用。Gradle 打包任务要求显式传入三段数字版本号，并根据版本号生成递增的 Android versionCode。自动化 CI 传入固定测试版本，不访问用户下载目录。
+每次用户请求打包时先询问版本号，用户已明确指定的版本直接使用。Windows 本地交付通过 PowerShell 7 的 `build-android.ps1` 串行构建，`versionName` 使用用户确认的版本，`versionCode` 由本机跨工作区共享的计数文件预留。重复打同名版本也递增，并超过旧版本编码。失败的构建号保留为已预留，重试使用更大的号码。Gradle 拒绝缺少构建号的本地打包，CI 仍可使用固定测试版本，不访问用户下载目录。
 
 本地 Windows 构建成功后，将 APK 临时复制到系统下载目录，校验 SHA-256，一致后原子替换目标文件，再删除下载目录中匹配 `aZCode-<数字版本>.apk` 的旧版本文件。失败时保留旧安装包并报告失败；不删除其他应用、其他扩展名或目录。构建失败不运行交付清理。
 
-验收：缺少版本或版本格式错误时禁止打包；成功包的应用版本、文件名和下载文件内容一致；旧版本清理、同名文件替换、其他文件保留、复制失败保留旧包；CI 不交付到下载目录。
+验收：缺少版本或版本格式错误时禁止打包；同名版本连续预留严格递增；并行调用不能使用同一构建号；成功包的应用版本、构建号、文件名和下载文件内容一致；旧版本清理、同名文件替换、其他文件保留、复制失败保留旧包；CI 不交付到下载目录。
 
 包体积优化：Android 中自检页和主界面共用 assets/ui 下的 sql.js/WASM；自检源码在浏览器开发环境中仍独立使用 dist 资源。运行时同步采用 Sync，移除过期副本。UI 旧哈希资源清理失败应中断构建，防止混入新包。评估 APK 体积时区分 debug/release、有效压缩内容及增量 ZIP 的空闲区；交付构建可使用 --rerun-tasks 消除旧打包状态，并验证签名兼容性。
 
@@ -28,6 +28,7 @@ packageDebug → 重压条目（等级 9）→ zipalign -p -f 4 → apksigner �
 ## 验证方式
 
 - `node mobile-runtime/build/apk-delivery-smoke.mjs`
+- `pwsh -File mobile-runtime/build/apk-build-number-smoke.ps1`
 - `node mobile-runtime/build/verify-repacked-apk.mjs`
 - `node mobile-runtime/build/bundle-guard-smoke.mjs`
 - `node mobile-runtime/build/ui-assets-smoke.mjs`

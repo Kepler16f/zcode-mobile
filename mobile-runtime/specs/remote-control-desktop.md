@@ -16,9 +16,22 @@
 - **内置轻量扫码**：`QrScanActivity` 基于原生 Camera2 + ZXing core（无 GMS 依赖），支持相机实时扫描与相册选图识别。
 - **桌面端无影响**：UI 入口与顶部选择器通过 `useMobileTargetController()` / `getRemoteControlBridge()` 门控，桌面与普通 Web 端自动返回 `null` 不渲染。
 
+## 远程侧栏项目和任务
+
+- 支持项目目录的桌面以窗口 Host 的 `project.readTree` 或已声明的 `window-project.readTree` 为准。目录按所属 Host 和项目 ID 展示，含没有任务或还未设置根目录的项目；任务按 `projectId` 归属，明确无项目的任务进入「任务」区。已保存的远程项目入口跟随 Host 目录和成员状态。
+- `workspace-list` 只用于可桥接工作区和老桌面兼容，任务中的执行目录不能创建项目入口。新版目录刷新失败保留该设备最后一次成功结果，切换桥接后丢弃迟到响应。
+- 点击新版项目或任务时，向原桌面 Host 传项目 ID 或任务 ID、所属 Host 和已有工作区键，请桌面选择实际工作区。手机不自行分配目录或启动 Host。
+
+```text
+桌面窗口 Host 项目树 → 该设备连接内的目录快照 → 侧栏项目及独立任务
+点击项目 / 任务 → workspace-bridge-open（项目或任务身份）→ 所属 Host → 现有手机桥接
+旧版 workspace-list → 旧版工作区侧栏
+```
+
 ## 验证方式
 
 - `node mobile-runtime/build/remote-control-smoke.mjs`
+- `node mobile-runtime/build/remote-project-sidebar-e2e.mjs`（Windows Edge，移动触摸布局）
 - `node mobile-runtime/build/bridge-contract-check.mjs`
 - `node mobile-runtime/build/startup-settings-smoke.mjs`
 - `./gradlew :app:testDebugUnitTest`（`RemoteControlTest`）

@@ -109,6 +109,7 @@ export interface AppProps {
   isDesktop?: boolean;
   isMacDesktop?: boolean;
   isWindowsDesktop?: boolean;
+  isRemoteDesktopMode?: boolean;
   supportsEmbeddedBrowser?: boolean;
 }
 

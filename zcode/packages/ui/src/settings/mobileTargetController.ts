@@ -22,6 +22,35 @@ export interface MobileRemoteWorkspaceItem {
   lastConnectionError?: string;
 }
 
+export interface MobileRemoteProject {
+  id: string;
+  hostId: string;
+  name: string;
+  offline: boolean;
+}
+
+export interface MobileRemoteProjectTask {
+  taskId: string;
+  hostId: string;
+  projectId: string | null;
+  workspacePath: string;
+  workspaceIdentity?: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  pinned: boolean;
+  archived: boolean;
+}
+
+export interface MobileRemoteProjectDirectory {
+  projects: MobileRemoteProject[];
+  tasks: MobileRemoteProjectTask[];
+}
+
+export type MobileRemoteProjectTarget =
+  | { projectId: string; hostId: string }
+  | Pick<MobileRemoteProjectTask, "taskId" | "hostId" | "workspacePath" | "workspaceIdentity">;
+
 export interface MobileRemoteDeviceSummary {
   key: string;
   name: string;
@@ -47,6 +76,7 @@ export interface MobileTargetSnapshot {
   loadingDevices: boolean;
   devices: MobileRemoteDeviceSummary[];
   workspaces: MobileRemoteWorkspaceItem[];
+  projectDirectory?: MobileRemoteProjectDirectory;
   activeWorkspaceKey: string | null;
   activeTaskId: string | null;
 }
@@ -68,6 +98,7 @@ export interface MobileTargetController {
   refreshAccountDevices(): Promise<void>;
   openWebFallback(deviceKey?: string): Promise<{ ok: boolean; error?: string }>;
   switchRemoteWorkspace(workspaceKey: string, taskId?: string): Promise<void>;
+  openRemoteProjectTarget(target: MobileRemoteProjectTarget): Promise<void>;
   retryActiveConnection(): Promise<void>;
 }
 
