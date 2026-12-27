@@ -39,7 +39,7 @@ interface RemoteSkillSyncDialogProps {
   onOpenChange: (open: boolean) => void;
   localSkillSyncService: ISkillSyncService;
   remoteSkillSyncService: ISkillSyncService;
-  remoteTarget: RemoteTarget;
+  remoteTarget: RemoteTarget | string;
   workspacePath: string;
   workspaceIdentity?: string;
   onSynced: () => Promise<void> | void;
@@ -68,9 +68,13 @@ function filterRemoteSkillSyncRows(
 }
 
 export function formatRemoteSkillSyncTarget(
-  remoteTarget: RemoteTarget,
+  remoteTarget: RemoteTarget | string,
   workspacePath: string,
 ): string {
+  // 手机直连的桌面使用设备显示名，不伪造 SSH 地址。
+  if (typeof remoteTarget === "string") {
+    return [remoteTarget, workspacePath].filter(Boolean).join(" · ");
+  }
   const target =
     remoteTarget.kind === "ssh"
       ? `${remoteTarget.username}@${remoteTarget.host}${remoteTarget.port ? `:${remoteTarget.port}` : ""}`

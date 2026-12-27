@@ -159,7 +159,7 @@ interface RemotePluginSyncDialogProps {
   remotePluginSyncService: IPluginSyncService;
   localZCodeAgentService?: RemotePluginSyncAgentService | null;
   remoteZCodeAgentService?: RemotePluginSyncAgentService | null;
-  remoteTarget: RemoteTarget;
+  remoteTarget: RemoteTarget | string;
   localWorkspacePath?: string;
   workspacePath: string;
   workspaceIdentity?: string;

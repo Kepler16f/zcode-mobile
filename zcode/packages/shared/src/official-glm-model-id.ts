@@ -3,6 +3,8 @@ const canonicalIds = [
   "GLM-5.4",
   "GLM-5.3",
   "GLM-5.3-Flash",
+  // 展示名兜底与官方 Registry 使用相同大小写，避免 FlashX 权益被丢弃。
+  "glm-5.3-flashx",
   "GLM-5V-Turbo",
   "GLM-5.2",
   "GLM-5.1",

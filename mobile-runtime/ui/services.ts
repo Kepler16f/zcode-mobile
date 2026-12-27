@@ -29,6 +29,8 @@ import {
   ISettingService,
   IZCodeAgentService,
   ISettingsSyncService,
+  ISkillSyncService,
+  IPluginSyncService,
   ISkillsService,
   ISubagentsService,
   IMediaPreviewService,
@@ -54,6 +56,8 @@ import { createFileService } from "@zcode/services/deep/file/fileService.js";
 import { createMediaPreviewService } from "@zcode/services/deep/media-preview/mediaPreview.js";
 import { createCommandsService } from "@zcode/services/deep/commands/commandsService.js";
 import { createMemoryService } from "@zcode/services/deep/memory/memoryService.js";
+import { createSkillSyncService } from "@zcode/services/deep/skill-sync/skillSyncService.js";
+import { createPluginSyncService } from "@zcode/services/deep/plugin-sync/pluginSyncService.js";
 import { createSettingsSyncService } from "@zcode/services/deep/settings-sync/settingsSyncService.js";
 import { createPluginsService } from "@zcode/services/deep/plugins/pluginsService.js";
 import { createPluginManagementService } from "@zcode/services/deep/plugins/pluginManagementService.js";
@@ -521,7 +525,7 @@ export async function createMobileServices(options: {
     },
     { name: "skillsService", descriptor: ISkillsService, make: () => skillsService },
     {
-      // 文件监视（0.9.3）：桌面用 fs.watch，Android 没有 inotify，改用有上限的轮询签名。
+      // 文件监视（0.9.3）：桌面用 fs.watch，Android 没有 inotify，改用分批轮询签名。
       // 工作区文件树与 Git 面板的自动刷新都走这一面；页面不可见时自动停摆。
       name: "fileWatcherService",
       descriptor: IFileWatcherService,
@@ -536,6 +540,8 @@ export async function createMobileServices(options: {
         appVersion:officialCompatibilityVersion(), platform:"linux-arm64"}),
     }) },
     { name: "clientScenesService", descriptor: IClientScenesService, make: () => createClientScenesService({apiClient:apiClient as never}) },
+    { name: "skillSyncService", descriptor: ISkillSyncService, make: () => createSkillSyncService() },
+    { name: "pluginSyncService", descriptor: IPluginSyncService, make: () => createPluginSyncService() },
     { name: "settingsSyncService", descriptor: ISettingsSyncService, make: () => createSettingsSyncService({ settingService }) },
     { name: "pluginsService", descriptor: IPluginsService, make: () => createPluginsService({ isDesktopRuntime: false }) },
     {
@@ -672,7 +678,6 @@ export async function createMobileServices(options: {
     // gitService 已经不在这份名单里了（0.4.11 A3）：注册了诚实降级面（isGitAvailable:false），
     // UI 的 Git 面板走"Git 不可用"分支而不是报错。gitCheckpointService 仍在（依赖真 git）。
     "gitCheckpointService", "botsService", "feedbackService",
-    "skillSyncService", "pluginSyncService",
     // windowControllerService 已经不在这份名单里了：listTaskList 与那两个 topic 的实时帧都是真的
     // （侧栏那一行从这里读、重拉从这里触发）。
     // 仍然会在未实现账本里点名的是 mutateTask / deleteArchivedTask 那几面（置顶、归档、删除）。

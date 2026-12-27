@@ -13,6 +13,10 @@ import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { formatUpdateSize } from "@/settings/mobileAppBridge.js";
 import type { AppUpdateFlow } from "@/settings/appUpdateFlow.js";
 
+function displayVersion(name: string, code?: number) {
+  return code == null ? name : name + " (" + code + ")";
+}
+
 /**
  * 更新浮窗本体（流程在 appUpdateFlow.ts）。
  *
@@ -58,7 +62,10 @@ export function AppUpdateDialog({
             {info?.latest
               ? intl.formatMessage(
                   { id: "settings.updateVersionLine" },
-                  { current: info.current ?? currentVersion, latest: info.latest },
+                  {
+                    current: displayVersion(info.current ?? currentVersion, info.currentCode),
+                    latest: displayVersion(info.latest, info.latestCode),
+                  },
                 )
               : intl.formatMessage(
                   { id: "settings.updateCurrentVersion" },

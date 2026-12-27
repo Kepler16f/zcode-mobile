@@ -47,6 +47,12 @@ export function compatPlugin(opts = {}) {
   return {
     name: "zcode-mobile-compat",
     setup(b) {
+      // 同步归档只需要 gzip 和 Readable.from；不向其他 Node 模块承诺完整流接口。
+      b.onResolve({ filter: /^node:(stream|zlib)$/ }, args => {
+        if (/[\\/](skillSyncArchive|pluginSyncArchive)\.[jt]s$/.test(args.importer)) {
+          return { path: path.join(here, "shims/sync-compression.mjs") };
+        }
+      });
       b.onResolve({ filter: /^node:/ }, (args) => resolve(args.path.slice(5), external));
       b.onResolve({ filter: /^[a-z_]+(\/[a-z_]+)?$/ }, (args) =>
         SHIMS[args.path] ? resolve(args.path, external) : undefined,

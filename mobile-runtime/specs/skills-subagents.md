@@ -25,3 +25,7 @@
 - `node mobile-runtime/build/skills-subagents-smoke.mjs`
 - `node mobile-runtime/build/skill-copy-smoke.mjs`
 - `node mobile-runtime/build/subagents-isolation-smoke.mjs`
+
+## 移动端同步与验收
+
+Skills 和插件同步由桌面原有服务管理候选、归档路径、大小上限、重复跳过和配置写入。移动端只提供 WebView gzip 流与应用私有目录的文件接口，配对后在设备切换列表按当前桥接能力展示同步入口。只在展开列表时读取远端状态，源为手机，目标为当前已配对桌面。切换连接时关闭旧弹窗。使用 mobile-runtime/build/mobile-sync-smoke.mjs 在独立内存盘中检查候选、跨目录导出导入和重复同步。

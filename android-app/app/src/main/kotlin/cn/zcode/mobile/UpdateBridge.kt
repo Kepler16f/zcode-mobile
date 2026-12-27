@@ -255,23 +255,24 @@ class UpdateBridge(private val context: Context) {
             val tag = release.optString("tag_name", "").trim()
             if (tag.isEmpty()) return errorJson("Release 里没有 tag_name")
 
-            val asset = findApkAsset(release.optJSONArray("assets"))
-                ?: return errorJson("该版本没有可下载的 .apk 资产")
-
             val latest = normalizeVersion(tag)
+            val asset = findApkAsset(release.optJSONArray("assets"), latest)
+                ?: return errorJson("该版本没有可下载的 .apk 资产")
+            val notes = release.optString("body", "")
+            val latestCode = UpdateVersion.buildCode(asset.optString("label", ""), notes)
             val current = currentVersionName()
             val currentCode = currentVersionCode()
-            val base = JSONObject().put("ok", true).put("current", current)
-            // 低版本号不算更新：线上出了比本地低的 tag 时不能提示"可更新"。
-            if (compareVersions(latest, current) <= 0) {
-                return base.put("hasUpdate", false).put("currentCode", currentCode).toString()
+            val base = JSONObject().put("ok", true).put("current", current).put("currentCode", currentCode)
+            if (!UpdateVersion.isNewer(latest, latestCode, current, currentCode)) {
+                return base.put("hasUpdate", false).toString()
             }
+            if (latestCode != null) base.put("latestCode", latestCode)
             return base
                 .put("hasUpdate", true)
                 .put("latest", latest)
                 .put("tag", tag)
                 .put("url", asset.optString("browser_download_url", ""))
-                .put("notes", summarizeNotes(release.optString("body", "")))
+                .put("notes", summarizeNotes(notes))
                 .put("size", asset.optLong("size", 0L))
                 .toString()
         } catch (e: Exception) {
@@ -281,47 +282,25 @@ class UpdateBridge(private val context: Context) {
         }
     }
 
-    /** assets 里挑第一个 .apk（按名字后缀，不看 mime）。 */
-    private fun findApkAsset(assets: org.json.JSONArray?): JSONObject? {
+    /** 替换附件时可能同时存在临时 APK，优先匹配正式文件名。 */
+    private fun findApkAsset(assets: org.json.JSONArray?, latest: String): JSONObject? {
         if (assets == null) return null
+        var fallback: JSONObject? = null
         for (i in 0 until assets.length()) {
             val asset = assets.optJSONObject(i) ?: continue
             val name = asset.optString("name", "")
             val url = asset.optString("browser_download_url", "")
-            if (name.endsWith(".apk", ignoreCase = true) && url.isNotEmpty()) return asset
+            if (url.isBlank() || !name.endsWith(".apk", ignoreCase = true)) continue
+            if (name.equals("aZCode-$latest.apk", ignoreCase = true)) return asset
+            if (fallback == null) fallback = asset
         }
-        return null
+        return fallback
     }
 
     /** tag 去掉 v 前缀（大小写都去），得到可比较的版本串。 */
     private fun normalizeVersion(tag: String): String {
         val trimmed = tag.trim()
         return if (trimmed.startsWith("v") || trimmed.startsWith("V")) trimmed.substring(1) else trimmed
-    }
-
-    /**
-     * 逐段比较版本号：按 "." 切段，每段取开头的数字比；段数不同按缺失段当 0。
-     * 返回 a<b → -1，a==b → 0，a>b → 1。
-     */
-    private fun compareVersions(a: String, b: String): Int {
-        val pa = a.split(".")
-        val pb = b.split(".")
-        val n = maxOf(pa.size, pb.size)
-        for (i in 0 until n) {
-            val x = numericSegment(pa.getOrNull(i))
-            val y = numericSegment(pb.getOrNull(i))
-            if (x != y) return if (x < y) -1 else 1
-        }
-        return 0
-    }
-
-    /** 取一段里的前导数字（"11" → 11，"2-beta" → 2，认不出 → 0）。 */
-    private fun numericSegment(segment: String?): Long {
-        if (segment.isNullOrEmpty()) return 0L
-        var end = 0
-        while (end < segment.length && segment[end] in '0'..'9') end++
-        if (end == 0) return 0L
-        return segment.substring(0, end).toLongOrNull() ?: 0L
     }
 
     /** release body 压成一行摘要（去掉多余空白，截到 300 字）。 */

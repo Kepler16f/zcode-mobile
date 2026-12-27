@@ -77,6 +77,13 @@ try{
 
  const named = await availability(activePlans, [{ show_name: "GLM 5.4 体验额度", total_units: 100 }]);
  assert.deepEqual(named.models, ["GLM-5.4"]);
+ const flashX = await availability(activePlans, [{ show_name: "GLM-5.3-FlashX 体验额度", total_units: 100 }]);
+ assert.deepEqual(flashX.models, ["glm-5.3-flashx"]);
+ for (const template of ["zai-standard-api", "bigmodel-standard-api"]) {
+   const rules = JSON.parse(readFileSync(path.join(root, "zcode/config/provider/zcode-builtin.json"), "utf8"));
+   const entry = rules.config.providerConfigRules.templateRules.find(rule => rule.templateId === template);
+   assert.ok(entry.config.builtinModelIds.includes("GLM-5.4"), template);
+ }
  const explicit = await availability(activePlans, [
    { capabilities: ["model:glm-5.4[1m]"], show_name: "GLM-5.3-Flash", total_units: 100 },
  ]);

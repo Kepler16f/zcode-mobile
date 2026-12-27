@@ -1,5 +1,7 @@
 # 移动端远程控制桌面（方案 A 升级：原生直连 4.0.0 Relay + 无感侧栏切换 + 凭据复用）
 
+项目目录按设备维护。各主机独立发布，单台无响应时先显示其他项目，刷新和退出取消旧 RPC。旧目录按主机、条目 ID 与根路径保留已解析的项目 ID，离线保留任务，明确移除后清除。验收覆盖挂起、迟到、断线和恢复。
+
 手机端在**不修改桌面端 ZCode 客户端**的前提下，优先通过本机已登录的 `zcodejwttoken` 直连官方 4.0.0 Relay（`GET /api/v1/remote/device`、`POST /api/v1/remote/token`、`wss://zcode.z.ai/api/v1/remote/ws2?token=...&mid=...`（兼容遗留 passHash 二维码走 `/ws`）、`rpc-frame`/`rpc-frame-ack` CRC32 分片协议 + `ChannelClient` + `RemoteServiceAccess`），将桌面端工作区与会话实时渲染到移动端原生的 `<Root>` 主界面中，并保留官方隔离 WebView 容器作为备用兜底入口。
 
 ## 核心能力

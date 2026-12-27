@@ -1,4 +1,4 @@
-import { ProxyChannel, type ChannelClient, type Event } from "@zcode/rpc";
+import { CancellationTokenSource, ProxyChannel, type ChannelClient, type Event } from "@zcode/rpc";
 import type { RemoteServiceAccess } from "@zcode/client";
 import type {
   MobileRemoteProject,
@@ -112,88 +112,120 @@ export function watchRemoteProjectDirectory({
   previousDirectory?: MobileRemoteProjectDirectory;
   onChange: (directory: MobileRemoteProjectDirectory) => void;
 }): () => void {
-  const project = ProxyChannel.toService<{ readTree(input?: { hostId: string }): Promise<unknown> }>(
-    client.getChannel(useWindowDirectory ? "window-project" : "project"),
-  );
-  const members = ProxyChannel.toService<{ readDirectory(): Promise<unknown> }>(
-    client.getChannel(useWindowDirectory ? "window-remote-projects" : "remote-projects"),
-  );
+  const project = client.getChannel(useWindowDirectory ? "window-project" : "project");
+  const members = client.getChannel(useWindowDirectory ? "window-remote-projects" : "remote-projects");
   const windowChanges = useWindowDirectory
     ? ProxyChannel.toService<{ onDidChange: Event<void> }>(client.getChannel("window-project-changes"))
     : null;
-  let disposed = false;
-  let reading = false;
-  let dirty = false;
+  let generation = 0;
   let previous = previousDirectory;
+  const pending = new Set<CancellationTokenSource>();
 
-  async function refresh() {
-    dirty = true;
-    if (reading || disposed) return;
-    reading = true;
+  // 直接使用通道的取消令牌，让挂起请求在超时、刷新或切换设备时释放 RPC 监听器。
+  async function read(channel: typeof project, method: string, args: unknown[]) {
+    const source = new CancellationTokenSource();
+    pending.add(source);
+    const timer = setTimeout(() => source.cancel(), 5000);
     try {
-      while (dirty && !disposed) {
-        dirty = false;
-        try {
-          const local = readTree(await project.readTree());
-          const entries = await members.readDirectory().then(readEntries, () => null);
-          if (disposed || dirty) continue;
-          const remote = await Promise.all(
-            [...new Set((entries ?? []).map((entry) => entry.hostId))].map(async (hostId) => {
-              try {
-                return [hostId, readTree(await project.readTree({ hostId }))] as const;
-              } catch {
-                return [hostId, null] as const;
-              }
-            }),
-          );
-          if (disposed || dirty) continue;
-          const byHost = new Map(remote);
-          const retainedProjects = new Map<string, MobileRemoteProject>();
-          if (entries === null) {
-            // 成员目录暂时不可读时，缺席不能解释为移除了远端项目。
-            for (const row of previous?.projects ?? []) {
-              if (row.hostId !== "local") retainedProjects.set(JSON.stringify([row.hostId, row.id]), row);
-            }
-          }
-          for (const entry of entries ?? []) {
-            const project = resolveProject(entry, byHost.get(entry.hostId)?.projects ?? []);
-            if (project?.deleted) continue;
-            const row = project ?? {
-              id: entry.projectId ?? `legacy:${entry.id}`,
-              hostId: entry.hostId,
-              name: entry.name,
-              offline: true,
-            };
-            retainedProjects.set(JSON.stringify([row.hostId, row.id]), row);
-          }
-          const retainedTasks = entries === null
-            ? previous?.tasks.filter((task) => task.hostId !== "local") ?? []
-            : remote.flatMap(([hostId, tree]) =>
-            (tree?.tasks ?? previous?.tasks ?? []).filter((task) => task.hostId === hostId &&
-              (task.projectId === null || retainedProjects.has(JSON.stringify([task.hostId, task.projectId]))),
-            ));
-          previous = {
-            projects: [...local.projects.filter((project) => !project.deleted), ...retainedProjects.values()],
-            tasks: [...local.tasks, ...retainedTasks],
-          };
-          onChange(previous);
-        } catch {
-          // 老 Host 没有项目 RPC；临时故障也不抹掉这个设备已显示的项目快照。
-        }
-      }
+      return await channel.call(method, args, source.token);
     } finally {
-      reading = false;
+      clearTimeout(timer);
+      pending.delete(source);
+      source.dispose();
     }
   }
 
+  function invalidate() {
+    generation++;
+    for (const source of pending) source.cancel();
+  }
+
+  function refresh() {
+    invalidate();
+    const current = generation;
+    const cached = previous;
+    let local: ReturnType<typeof readTree> | undefined;
+    let entries: DirectoryEntry[] | null = null;
+    const trees = new Map<string, ReturnType<typeof readTree> | null>();
+
+    // 每个主机独立发布。成员目录迟到时保留上轮快照，只有明确移除才删除。
+    function publish() {
+      if (generation !== current) return;
+      const projects: MobileRemoteProject[] = local
+        ? local.projects.filter(row => !row.deleted)
+        : cached?.projects.filter(row => row.hostId === "local") ?? [];
+      const tasks = local ? [...local.tasks] : cached?.tasks.filter(row => row.hostId === "local") ?? [];
+      if (entries === null) {
+        if (!local) return;
+        projects.push(...(cached?.projects.filter(row => row.hostId !== "local") ?? []));
+        tasks.push(...(cached?.tasks.filter(row => row.hostId !== "local") ?? []));
+      } else {
+        if (!local && !cached && !entries.length) return;
+        const retained = new Map<string, MobileRemoteProject>();
+        for (const entry of entries) {
+          const tree = trees.get(entry.hostId);
+          const resolved = tree && resolveProject(entry, tree.projects);
+          if (resolved?.deleted) continue;
+          const prior = tree ? undefined : cached?.projects.find(row => row.hostId === entry.hostId &&
+            (entry.legacyRoot
+              ? row.legacyEntryId === entry.id && row.legacyRoot === entry.legacyRoot
+              : row.id === entry.projectId));
+          const row = {
+            id: resolved?.id ?? prior?.id ?? entry.projectId ?? "legacy:" + entry.id,
+            hostId: entry.hostId,
+            name: resolved?.name ?? prior?.name ?? entry.name,
+            offline: resolved ? false : tree === undefined ? prior?.offline ?? true : true,
+            ...(entry.legacyRoot ? { legacyEntryId: entry.id, legacyRoot: entry.legacyRoot } : {}),
+          };
+          retained.set(JSON.stringify([row.hostId, row.id]), row);
+        }
+        projects.push(...retained.values());
+        for (const hostId of new Set(entries.map(entry => entry.hostId))) {
+          const rows = trees.get(hostId)?.tasks ?? cached?.tasks ?? [];
+          for (const task of rows) {
+            if (task.hostId === hostId &&
+              (task.projectId === null || retained.has(JSON.stringify([hostId, task.projectId])))) tasks.push(task);
+          }
+        }
+      }
+      previous = { projects, tasks };
+      onChange(previous);
+    }
+
+    void read(project, "readTree", []).then(readTree).then(tree => {
+      local = tree;
+      publish();
+    }, () => { /* 旧桌面没有项目通道，保留已有目录或兼容视图。 */ });
+    void read(members, "readDirectory", []).then(readEntries).then(rows => {
+      if (generation !== current || !rows) return;
+      entries = rows;
+      publish();
+      for (const hostId of new Set(rows.map(entry => entry.hostId))) {
+        void read(project, "readTree", [{ hostId }]).then(readTree).catch(() => null).then(tree => {
+          trees.set(hostId, tree);
+          publish();
+        });
+      }
+    }, () => { /* 读取失败不视为清空成员。 */ });
+  }
+
+  let scheduled: ReturnType<typeof setTimeout> | undefined;
+  function schedule() {
+    if (scheduled !== undefined) return;
+    scheduled = setTimeout(() => {
+      scheduled = undefined;
+      refresh();
+    }, 40);
+  }
   const subscription = windowChanges
-    ? windowChanges.onDidChange(() => void refresh())
-    : services.broadcastService.onMessage((message) => {
-        if (message.channel === "state:projects") void refresh();
+    ? windowChanges.onDidChange(schedule)
+    : services.broadcastService.onMessage(message => {
+        if (message.channel === "state:projects") schedule();
       });
-  void refresh();
+  refresh();
   return () => {
-    disposed = true;
     subscription.dispose();
+    clearTimeout(scheduled);
+    invalidate();
   };
 }

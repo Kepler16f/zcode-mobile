@@ -35,37 +35,37 @@ const { id } = await service.watch({ path: "/work/watched" });
 service.onDynamicChange(id)((event) => events.push(event));
 
 vfs.writeFile("/work/watched/a.txt", "one", {});
-service.tick();
+await service.tick();
 await wait(220);
 check("新增文件触发事件", events.length === 1, JSON.stringify(events));
 check("事件带被监视目录", events[0]?.dirPath === "/work/watched");
 check("单一变化带 changedPath", typeof events[0]?.changedPath === "string", JSON.stringify(events[0]));
 
 vfs.writeFile("/work/watched/a.txt", "two-longer", {});
-service.tick();
+await service.tick();
 await wait(220);
 check("内容变化触发事件", events.length === 2, String(events.length));
 
 vfs.unlinkSync("/work/watched/a.txt");
-service.tick();
+await service.tick();
 await wait(220);
 check("删除触发事件", events.length === 3, String(events.length));
 
 vfs.writeFile("/work/watched/b.txt", "x", {});
 vfs.writeFile("/work/watched/c.txt", "y", {});
-service.tick();
+await service.tick();
 await wait(220);
 check("多个变化合并为一次保守事件", events.length === 4, String(events.length));
 check("多变化事件不带 changedPath", events[3]?.changedPath === undefined, JSON.stringify(events[3]));
 
 const before = events.length;
-service.tick();
+await service.tick();
 await wait(220);
 check("无变化不发事件", events.length === before, String(events.length));
 
 await service.unwatch({ id });
 vfs.writeFile("/work/watched/d.txt", "z", {});
-service.tick();
+await service.tick();
 await wait(220);
 check("unwatch 后不再发事件", events.length === before, String(events.length));
 
@@ -81,6 +81,19 @@ let relativeError = null;
 try { await service.watch({ path: "relative/path" }); } catch (e) { relativeError = String(e?.message ?? e); }
 check("相对路径被拒绝", /绝对路径/.test(String(relativeError)), String(relativeError));
 
+for (let i = 0; i < 85; i++) vfs.mkdir("/work/watched/d" + i, { recursive: true });
+const tail = "/work/watched/d84/end.txt";
+vfs.writeFile(tail, "before", {});
+const deep = await service.watch({ path: "/work/watched", recursive: true });
+const changes = [];
+service.onDynamicChange(deep.id)(event => changes.push(event));
+await service.tick();
+await wait(220);
+check("完整初始快照不会误报尾部文件", changes.length === 0);
+vfs.writeFile(tail, "after edit", {});
+await service.tick();
+await wait(220);
+check("超出旧目录上限的尾部修改可见", changes.length === 1 && changes[0].changedPath === tail);
 service.disposeAll();
 rmSync(out, { force: true });
 const failed = results.filter((r) => !r.ok);

@@ -10,7 +10,7 @@
 //    退化为逐个 statSync（N 次往返），仍可用但更慢。
 //  - SAF 树：一次 readdir + 目录自身 mtime。子文件的**内容**改动检测不到
 //    （SAF 每次 stat 约 30-40ms，逐个 stat 会让主线程卡住），只报告增删改名。
-//  - 递归监视有上限（目录数与条目数），超限后只报告已扫描部分并省略 changedPath。
+//  - 本地递归分批让出主线程，整轮完成后再比较，防止把尚未扫描的文件误报为删除。
 // 轮询在页面不可见时暂停：后台还扫树只会耗电发热，正是之前"用一会儿就卡"的来源之一。
 import { Emitter, Event, type Event as RpcEvent } from "@zcode/rpc";
 import type { FileWatchEvent } from "@zcode/shared";
@@ -19,9 +19,8 @@ import * as vfs from "../compat/vfs.mjs";
 const POLL_INTERVAL_MS = 5_000;
 const SAF_POLL_INTERVAL_MS = 10_000;
 const DEBOUNCE_MS = 150;
-/** 递归监视的扫描上限；超限即降级为"保守刷新"（事件不带 changedPath）。 */
-const MAX_DIRS = 80;
-const MAX_ENTRIES = 1_500;
+const STAT_BATCH_SIZE = 128;
+const SCAN_BUDGET_MS = 8;
 const IGNORED_DIRS = new Set([
   ".git",
   "node_modules",
@@ -41,11 +40,7 @@ const SLICE_YIELD_MS = 16;
 function yieldSlice(): Promise<void> {
   // 使用真实 16ms 定时片让出主线程，给 Chromium 触摸输入与渲染留出完整帧窗口；
   // 0ms MessageChannel 在 Android WebView 上会抢在输入合成之前连续执行，反而制造唤醒/首屏卡顿。
-  return new Promise((resolve) => {
-    const timer = globalThis.setTimeout(resolve, SLICE_YIELD_MS);
-    const unref = (timer as unknown as { unref?: () => void })?.unref;
-    if (typeof unref === "function") unref.call(timer);
-  });
+  return new Promise(resolve => globalThis.setTimeout(resolve, SLICE_YIELD_MS));
 }
 
 type Signature = string;
@@ -76,153 +71,75 @@ function childPath(dir: string, name: string): string {
   return dir === "/" ? `/${name}` : `${dir}/${name}`;
 }
 
-/** 一次目录扫描：返回 绝对路径 → 签名。SAF 只取名字集合与目录自身 mtime。 */
-function scanDirectory(dir: string, into: Map<string, Signature>, state: { dirs: number; entries: number }, recursive: boolean): void {
-  if (state.dirs >= MAX_DIRS || state.entries >= MAX_ENTRIES) return;
-  state.dirs++;
-  let names: string[];
-  try {
-    names = vfs.readdirSync(dir);
-  } catch {
-    return; // 目录被删掉或无权读取：这一轮跳过，不当成故障
-  }
-  state.entries += names.length;
-  const saf = isSafPath(dir);
-  const paths = names.map((name) => childPath(dir, name));
-  let stats: Map<string, { kind: string; mtimeMs: number; size: number }> = new Map();
-  if (!saf && paths.length) {
-    // 批量 stat：1 次往返。旧桥没有这个操作时退化为逐个 stat（仍是真数据，只是慢）。
-    try {
-      for (const item of vfs.statMany(paths)) {
-        if (item.ok && item.exists) {
-          stats.set(item.path, { kind: item.kind, mtimeMs: item.mtimeMs, size: item.size });
-        }
-      }
-    } catch {
-      stats = new Map();
-    }
-    if (!stats.size) {
-      for (const path of paths) {
-        try {
-          const st = vfs.statSync(path);
-          stats.set(path, {
-            kind: st.isDirectory() ? "dir" : st.isSymbolicLink() ? "link" : "file",
-            mtimeMs: Number(st.mtimeMs ?? 0),
-            size: Number(st.size ?? 0),
-          });
-        } catch {
-          // 已消失的条目：下一轮快照里就没有它，视为删除
-        }
-      }
-    }
-  }
-  for (const name of names) {
-    const path = childPath(dir, name);
-    const info = stats.get(path);
-    into.set(path, info ? statSignature(info.kind, info.mtimeMs, info.size) : "unknown");
-  }
-  if (!saf && recursive) {
-    for (const name of names) {
-      if (IGNORED_DIRS.has(name)) continue;
-      const path = childPath(dir, name);
-      if (stats.get(path)?.kind === "dir") scanDirectory(path, into, state, recursive);
-    }
-  }
-}
-
-async function scanDirectoryAsync(
-  dir: string,
-  into: Map<string, Signature>,
-  state: { dirs: number; entries: number },
-  recursive: boolean,
-  isCancelled: () => boolean,
-): Promise<void> {
-  if (isCancelled() || state.dirs >= MAX_DIRS || state.entries >= MAX_ENTRIES) return;
-  state.dirs++;
-  let names: string[];
-  try {
-    names = vfs.readdirSync(dir);
-  } catch {
-    return;
-  }
-  state.entries += names.length;
-  const saf = isSafPath(dir);
-  const paths = names.map((name) => childPath(dir, name));
-  let stats: Map<string, { kind: string; mtimeMs: number; size: number }> = new Map();
-  if (!saf && paths.length) {
-    try {
-      for (const item of vfs.statMany(paths)) {
-        if (item.ok && item.exists) {
-          stats.set(item.path, { kind: item.kind, mtimeMs: item.mtimeMs, size: item.size });
-        }
-      }
-    } catch {
-      stats = new Map();
-    }
-    if (!stats.size) {
-      let statCount = 0;
-      for (const path of paths) {
-        if (isCancelled()) return;
-        if (statCount > 0 && statCount % 16 === 0) {
-          await yieldSlice();
-          if (isCancelled()) return;
-        }
-        statCount++;
-        try {
-          const st = vfs.statSync(path);
-          stats.set(path, {
-            kind: st.isDirectory() ? "dir" : st.isSymbolicLink() ? "link" : "file",
-            mtimeMs: Number(st.mtimeMs ?? 0),
-            size: Number(st.size ?? 0),
-          });
-        } catch {
-          // ignore vanished entry
-        }
-      }
-    }
-  }
-  for (const name of names) {
-    const path = childPath(dir, name);
-    const info = stats.get(path);
-    into.set(path, info ? statSignature(info.kind, info.mtimeMs, info.size) : "unknown");
-  }
-  if (!saf && recursive) {
-    for (const name of names) {
-      if (isCancelled() || state.dirs >= MAX_DIRS || state.entries >= MAX_ENTRIES) return;
-      if (IGNORED_DIRS.has(name)) continue;
-      const path = childPath(dir, name);
-      if (stats.get(path)?.kind === "dir") {
-        // 每下钻一个子目录前主动让出主线程，避免首屏与侧栏点击被同步文件扫描卡死。
-        await yieldSlice();
-        await scanDirectoryAsync(path, into, state, recursive, isCancelled);
-      }
-    }
-  }
-}
-
+/** 按时间片继续扫描同一棵树，避免固定目录上限令尾部文件永久失去监视。 */
 async function snapshotOfAsync(
   path: string,
   recursive: boolean,
   isCancelled: () => boolean,
 ): Promise<Map<string, Signature>> {
   const out = new Map<string, Signature>();
-  const state = { dirs: 0, entries: 0 };
-  await scanDirectoryAsync(path, out, state, recursive, isCancelled);
-  if (isCancelled()) return out;
-  try {
-    const st = vfs.statSync(path);
-    out.set(path, statSignature("dir", Number(st.mtimeMs ?? 0), 0));
-  } catch {
-    out.set(path, "missing");
+  const directories = [path];
+  const saf = isSafPath(path);
+  let deadline = Date.now() + SCAN_BUDGET_MS;
+  while (directories.length && !isCancelled()) {
+    if (Date.now() >= deadline) {
+      await yieldSlice();
+      if (isCancelled()) return out;
+      deadline = Date.now() + SCAN_BUDGET_MS;
+    }
+    const dir = directories.pop()!;
+    let names: string[];
+    try {
+      names = vfs.readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (let start = 0; start < names.length; start += STAT_BATCH_SIZE) {
+      if (start > 0 || Date.now() >= deadline) {
+        await yieldSlice();
+        if (isCancelled()) return out;
+        deadline = Date.now() + SCAN_BUDGET_MS;
+      }
+      const batch = names.slice(start, start + STAT_BATCH_SIZE);
+      const paths = batch.map(name => childPath(dir, name));
+      const stats = new Map<string, { kind: string; mtimeMs: number; size: number }>();
+      if (!saf) {
+        try {
+          for (const item of vfs.statMany(paths)) {
+            if (item.ok && item.exists) stats.set(item.path, item);
+          }
+        } catch {
+          // 老桥没有批量接口，逐个读取时也遵守时间预算。
+        }
+        if (!stats.size) {
+          for (const file of paths) {
+            if (Date.now() >= deadline) {
+              await yieldSlice();
+              if (isCancelled()) return out;
+              deadline = Date.now() + SCAN_BUDGET_MS;
+            }
+            try {
+              const st = vfs.statSync(file);
+              stats.set(file, {
+                kind: st.isSymbolicLink() ? "link" : st.isDirectory() ? "dir" : "file",
+                mtimeMs: Number(st.mtimeMs ?? 0),
+                size: Number(st.size ?? 0),
+              });
+            } catch {
+              // 枚举后已消失的条目由下一轮复核。
+            }
+          }
+        }
+      }
+      for (const name of batch) {
+        const file = childPath(dir, name);
+        const info = stats.get(file);
+        out.set(file, info ? statSignature(info.kind, info.mtimeMs, info.size) : "unknown");
+        if (recursive && info?.kind === "dir" && !IGNORED_DIRS.has(name)) directories.push(file);
+      }
+    }
   }
-  return out;
-}
-
-function snapshotOf(path: string, recursive: boolean): Map<string, Signature> {
-  const out = new Map<string, Signature>();
-  const state = { dirs: 0, entries: 0 };
-  scanDirectory(path, out, state, recursive);
-  // 目录自身的 mtime：增删改会动它；SAF 下它也是唯一可得的目录级信号。
+  if (isCancelled()) return out;
   try {
     const st = vfs.statSync(path);
     out.set(path, statSignature("dir", Number(st.mtimeMs ?? 0), 0));
@@ -264,24 +181,13 @@ export function createMobileFileWatcherService(options: { pollIntervalMs?: numbe
     watcher.debounceTimer = setTimeout(() => flush(watcher), DEBOUNCE_MS);
   }
 
-  function pollSync(watcher: Watcher): void {
-    if (watcher.disposed) return;
-    let next: Map<string, Signature>;
-    try {
-      next = snapshotOf(watcher.path, watcher.recursive);
-    } catch (error) {
-      say(`文件监视扫描失败（${watcher.path}）：${String((error as Error)?.message ?? error)}`);
-      return;
-    }
-    applySnapshot(watcher, next);
-  }
-
   async function pollAsync(watcher: Watcher): Promise<void> {
     if (watcher.disposed || watcher.scanning) return;
     watcher.scanning = true;
     try {
-      const next = await snapshotOfAsync(watcher.path, watcher.recursive, () => watcher.disposed);
-      if (watcher.disposed) return;
+      const cancelled = () => watcher.disposed || (typeof document !== "undefined" && document.visibilityState === "hidden");
+      const next = await snapshotOfAsync(watcher.path, watcher.recursive, cancelled);
+      if (cancelled()) return;
       applySnapshot(watcher, next);
     } catch (error) {
       say(`文件监视扫描失败（${watcher.path}）：${String((error as Error)?.message ?? error)}`);
@@ -398,8 +304,8 @@ export function createMobileFileWatcherService(options: { pollIntervalMs?: numbe
     },
 
     /** 供自检与测试直接触发一次扫描。 */
-    tick(): void {
-      for (const watcher of watchers.values()) pollSync(watcher);
+    async tick(): Promise<void> {
+      for (const watcher of watchers.values()) await pollAsync(watcher);
     },
   };
 }

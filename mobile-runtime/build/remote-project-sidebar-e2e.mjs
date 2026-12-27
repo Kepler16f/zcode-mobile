@@ -20,6 +20,19 @@ const bundle = await require("esbuild").build({
       import { createRoot } from 'react-dom/client';
       import { MobileRemoteProjectList, MobileRemoteTaskList } from '@/settings/MobileRemoteProjectSidebar.js';
       import { ZCodeIntlProvider } from '@/i18n/IntlProvider.js';
+      import { TooltipProvider } from '@/components/ui/tooltip.js';
+      import { MobileSyncActions } from './mobile-runtime/ui/mobile-sync-actions.tsx';
+      const local = {
+        skillSyncService: { listLocalUserSkillCandidates: async () => {
+          globalThis.localSkillReads = (globalThis.localSkillReads ?? 0) + 1;
+          return { candidates: [], maxArchiveBytes: 1024 };
+        } },
+        pluginSyncService: {},
+      };
+      const remote = {
+        skillSyncService: { listRemoteUserSkillStatuses: async () => ({ statuses: [] }) },
+        pluginSyncService: { listRemoteUserPluginStatuses: async () => { throw new Error("unsupported"); } },
+      };
       const directory = {
         projects: [
           { id: 'project-a', hostId: 'local', name: 'First project' },
@@ -35,6 +48,9 @@ const bundle = await require("esbuild").build({
       const onOpen = async (target) => { globalThis.openedTarget = target; };
       createRoot(document.getElementById('root')).render(
         <ZCodeIntlProvider initialLocale="en-US">
+          <TooltipProvider>
+            <MobileSyncActions local={local} remote={remote} deviceName="Demo desktop" workspacePath="/shared" />
+          </TooltipProvider>
           <section aria-label="Projects">
             <MobileRemoteProjectList directory={directory} sortBy="updated" onOpen={onOpen} />
           </section>
@@ -52,6 +68,8 @@ const browser = await chromium.launch({
 });
 try {
   const page = await browser.newPage({ viewport: { width: 393, height: 851 }, hasTouch: true });
+  const pageErrors = [];
+  page.on("pageerror", error => pageErrors.push(error.message));
   await page.setContent('<div id="root"></div>');
   await page.addScriptTag({ content: bundle.outputFiles[0].text });
   const projects = page.getByRole("region", { name: "Projects" });
@@ -70,6 +88,14 @@ try {
   assert.deepEqual(await page.evaluate(() => globalThis.openedTarget), { projectId: "project-b", hostId: "local" });
   await tasks.getByRole("button", { name: "Standalone task" }).tap();
   assert.equal(await page.evaluate(() => globalThis.openedTarget.taskId), "task-b");
+  await page.getByTestId("mobile-sync-skills").tap();
+  await page.waitForFunction(() => globalThis.localSkillReads > 0);
+  assert.deepEqual(pageErrors, []);
+  assert.equal(await page.getByTestId("mobile-sync-plugins").count(), 0);
+  const dialog = page.getByRole("dialog");
+  await dialog.waitFor();
+  assert.match(await dialog.innerText(), /Demo desktop.*\/shared/);
+  assert.deepEqual(pageErrors, []);
   console.log("remote-project-sidebar-e2e: PASS");
 } finally {
   await browser.close();

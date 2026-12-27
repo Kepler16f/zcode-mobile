@@ -153,6 +153,10 @@ export async function pushGitBranch(options: {
   const remoteName = requested || "origin";
   const { url, onAuth } = await networkRemote(core, fs, dir, remoteName, input);
   const http = await loadGitHttp(signal);
+  // isomorphic-git 默认读取 branch.merge，成功提示和建立上游都必须使用实际目标。
+  const merge = await core.getConfig({ fs, dir, path: "branch." + branch + ".merge" });
+  const destination = typeof merge === "string" && merge.startsWith("refs/heads/")
+    ? merge.slice("refs/heads/".length) : branch;
   const pushResult = (await core.push({
     fs,
     http,
@@ -160,6 +164,7 @@ export async function pushGitBranch(options: {
     remote: remoteName,
     ...(url ? { url } : {}),
     ref: branch,
+    remoteRef: "refs/heads/" + destination,
     force: input.force === true,
     onAuth,
   })) as { ok?: boolean; refs?: Record<string, string> };
@@ -168,9 +173,9 @@ export async function pushGitBranch(options: {
   if (pushResult.ok === false) throw new Error("Git 推送失败：远端拒绝更新。");
   if (options.establishUpstream) {
     await core.setConfig({ fs, dir, path: `branch.${branch}.remote`, value: remoteName });
-    await core.setConfig({ fs, dir, path: `branch.${branch}.merge`, value: `refs/heads/${branch}` });
+    await core.setConfig({ fs, dir, path: `branch.${branch}.merge`, value: "refs/heads/" + destination });
   }
-  return { remoteName, trackingBranchName: `${remoteName}/${branch}`, setUpstream: Boolean(options.establishUpstream) };
+  return { remoteName, trackingBranchName: remoteName + "/" + destination, setUpstream: Boolean(options.establishUpstream) };
 }
 
 /** 桥传输的入参形状（isomorphic-git 会传 async iterable 的 body）。 */

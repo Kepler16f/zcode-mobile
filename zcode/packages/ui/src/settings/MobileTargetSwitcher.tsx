@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { createContext, useContext, useState, type ReactNode } from "react";
 import {
   Check,
   ChevronDown,
@@ -22,6 +22,8 @@ import {
   type MobileRemoteConnectionStatus,
   type MobileRemoteDeviceSummary,
 } from "@/settings/mobileTargetController.js";
+
+export const MobileSyncActionsContext = createContext<ReactNode>(null);
 
 function isBusyStatus(status: MobileRemoteConnectionStatus): boolean {
   return (
@@ -73,6 +75,7 @@ function getStatusVisual(
 }
 
 export function MobileTargetSwitcher({ onLogin }: { onLogin?: () => void }) {
+  const syncActions = useContext(MobileSyncActionsContext);
   const { intl } = useZCodeIntl();
   const binding = useMobileTargetController();
   const [expanded, setExpanded] = useState(false);
@@ -195,6 +198,7 @@ export function MobileTargetSwitcher({ onLogin }: { onLogin?: () => void }) {
             {isLocal ? <Check className="size-3.5 shrink-0 text-primary" /> : null}
           </button>
 
+          {!isLocal && snapshot.activeStatus === "paired" ? syncActions : null}
           {snapshot.devices.map((device) => {
             const selected = !isLocal && snapshot.activeDeviceKey === device.key;
             const visual = getStatusVisual(device, intl.formatMessage);

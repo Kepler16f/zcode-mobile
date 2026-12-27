@@ -24,6 +24,8 @@ import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Root, ZCodeIntlProvider, generateMobileDeviceFingerprint, setStreamClientId } from "@zcode/ui";
 import { AppErrorBoundary } from "@/ErrorBoundary.js";
+import { MobileSyncActionsContext } from "@/settings/MobileTargetSwitcher.js";
+import { MobileSyncActions } from "./mobile-sync-actions.js";
 import { setMobileTargetController } from "@/settings/mobileTargetController.js";
 import { ChannelClient } from "@zcode/rpc";
 import { RemoteServiceAccess } from "@zcode/client";
@@ -633,25 +635,37 @@ function MobileAppShell({
             settingService={bundle.services.settingService}
             broadcastService={bundle.services.broadcastService}
           >
-            <Root
-              key={`remote:${bundle.deviceKey}:${bundle.bridge.bridgeSessionId}`}
-              services={bundle.services}
-              platform={bundle.platform}
-              isRemoteDesktopMode
-              remoteDesktopWorkspaces={bundle.workspaces}
-              onRemoteDesktopSwitchWorkspace={(workspaceKey, taskId) => {
-                void remoteManager.switchRemoteWorkspace(workspaceKey, taskId);
-              }}
-              initialWorkspaceAbsPath={bundle.bridge.workspacePath}
-              initialWorkspaceIdentity={bundle.bridge.kind === "remote" ? bundle.bridge.workspaceIdentity : undefined}
-              initialWorkspacePurpose={initialWorkspacePurpose}
-              initialTaskId={bundle.bridge.initialTaskId}
-              restoreSession={false}
-              allowOpenWorkspace={false}
-              supportsEmbeddedBrowser={false}
-              allowRemoteWorkspace={false}
-              assistantCodeCommentCardsEnabled
-            />
+            <MobileSyncActionsContext.Provider value={
+              bundle.status === "paired" && bundle.bridge.kind === "local" ? (
+                <MobileSyncActions
+                  key={bundle.bridge.bridgeSessionId}
+                  local={localServices}
+                  remote={bundle.services}
+                  deviceName={bundle.deviceName}
+                  workspacePath={bundle.bridge.workspacePath}
+                />
+              ) : null
+            }>
+              <Root
+                key={`remote:${bundle.deviceKey}:${bundle.bridge.bridgeSessionId}`}
+                services={bundle.services}
+                platform={bundle.platform}
+                isRemoteDesktopMode
+                remoteDesktopWorkspaces={bundle.workspaces}
+                onRemoteDesktopSwitchWorkspace={(workspaceKey, taskId) => {
+                  void remoteManager.switchRemoteWorkspace(workspaceKey, taskId);
+                }}
+                initialWorkspaceAbsPath={bundle.bridge.workspacePath}
+                initialWorkspaceIdentity={bundle.bridge.kind === "remote" ? bundle.bridge.workspaceIdentity : undefined}
+                initialWorkspacePurpose={initialWorkspacePurpose}
+                initialTaskId={bundle.bridge.initialTaskId}
+                restoreSession={false}
+                allowOpenWorkspace={false}
+                supportsEmbeddedBrowser={false}
+                allowRemoteWorkspace={false}
+                assistantCodeCommentCardsEnabled
+              />
+            </MobileSyncActionsContext.Provider>
           </ZCodeIntlProvider>
         </AppErrorBoundary>
       </div>

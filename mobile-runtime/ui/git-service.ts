@@ -91,48 +91,73 @@ export function createMobileGitService(options: { load?: (workspacePath: string)
       autoRefreshWatchPaths: [], branchName: null, trackingBranchName: null, headRefType: "branch",
       ahead: 0, behind: 0, isDirty: false, isGitAvailable: Boolean(ctx), isRepository: Boolean(ctx?.isRepository) };
     if (!ctx?.isRepository) return base;
-    const { branchName, tracking, ahead, behind } = await branchInfo(ctx);
+    const { branchName, tracking, upstream } = await branchInfo(ctx);
+    const { ahead, behind } = upstream
+      ? await compareHistory(ctx, await ctx.git.resolveRef({ fs: ctx.fs, dir: ctx.dir, ref: "HEAD" }), upstream)
+      : { ahead: 0, behind: 0 };
     const states = stateSnapshot ?? await scanGitStates(ctx);
     return { ...base, branchName, trackingBranchName: tracking, headRefType: branchName ? "branch" : "detached",
       ahead, behind, isDirty: states.length > 0 };
   }
 
-  /**
-   * 分支与上游的事实（当前分支、上游分支名、领先/落后计数）。
-   * summary、分支比较与推送都从这里读「当前在哪个分支、上游是谁」——
-   * 同一件事有三份读法就会各自漂移（尤其「上游存在但远端引用已删」这种半真状态）。
-   */
-  async function branchInfo(ctx: GitContext): Promise<{
-    branchName: string | null;
-    tracking: string | null;
-    ahead: number;
-    behind: number;
-  }> {
+  // 摘要与比较使用同一对不可变提交。缓存只保存计数和共同祖先，不保留历史正文。
+  type Comparison = { ahead: number; behind: number; base: string | null };
+  let lastComparison: { key: string; result: Promise<Comparison> } | undefined;
+
+  async function compareHistory(ctx: GitContext, head: string, upstream: string): Promise<Comparison> {
+    if (head === upstream) return { ahead: 0, behind: 0, base: head };
+    // 浅克隆加深时引用可以不变，边界文件也必须参与缓存键。
+    let shallow = "";
+    try {
+      shallow = String(await ctx.fs.promises.readFile(ctx.dir + "/.git/shallow", "utf8"));
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ENOENT") return countHistory(ctx, head, upstream);
+    }
+    const key = JSON.stringify([ctx.dir, head, upstream, shallow]);
+    if (lastComparison?.key === key) return lastComparison.result;
+    const result = countHistory(ctx, head, upstream);
+    lastComparison = { key, result };
+    try {
+      return await result;
+    } catch (error) {
+      if (lastComparison?.result === result) lastComparison = undefined;
+      throw error;
+    }
+  }
+
+  async function countHistory(ctx: GitContext, head: string, upstream: string): Promise<Comparison> {
+    const readIds = async (ref: string): Promise<string[]> => {
+      const commits: Array<{ oid: string }> = await ctx.git.log({ fs: ctx.fs, dir: ctx.dir, ref });
+      return commits.map(commit => commit.oid);
+    };
+    const remoteIds = new Set(await readIds(upstream));
+    const local = await readIds(head);
+    let common = 0;
+    let base: string | null = null;
+    for (const oid of local) {
+      if (remoteIds.has(oid)) {
+        base ??= oid;
+        common++;
+      }
+    }
+    return { ahead: local.length - common, behind: remoteIds.size - common, base };
+  }
+
+  async function branchInfo(ctx: GitContext) {
     const branchName = await ctx.git.currentBranch({ fs: ctx.fs, dir: ctx.dir, fullname: false }).catch(() => null) as string | null;
     const remote = branchName ? await ctx.git.getConfig({ fs: ctx.fs, dir: ctx.dir, path: `branch.${branchName}.remote` }).catch(() => null) as string | null : null;
     const merge = branchName ? await ctx.git.getConfig({ fs: ctx.fs, dir: ctx.dir, path: `branch.${branchName}.merge` }).catch(() => null) as string | null : null;
-    let tracking = remote && merge?.startsWith("refs/heads/") ? `${remote}/${merge.slice(11)}` : null;
-    let ahead = 0, behind = 0;
-    if (branchName && tracking) {
+    const upstreamBranch = merge?.startsWith("refs/heads/") ? merge.slice(11) : null;
+    const tracking = remote && upstreamBranch ? remote + "/" + upstreamBranch : null;
+    let upstream: string | null = null;
+    if (tracking) {
       try {
-        await ctx.git.resolveRef({ fs: ctx.fs, dir: ctx.dir, ref: `refs/remotes/${tracking}` });
+        upstream = await ctx.git.resolveRef({ fs: ctx.fs, dir: ctx.dir, ref: "refs/remotes/" + tracking });
       } catch (error) {
-        // 上游配置在、远端引用却不在（例如还没 fetch）：如实当作「没有上游」，不编造领先/落后。
         if ((error as { code?: string })?.code !== "NotFoundError") throw error;
-        tracking = null;
       }
     }
-    if (branchName && tracking) {
-      const [local, upstream] = await Promise.all([
-        ctx.git.log({ fs: ctx.fs, dir: ctx.dir, ref: branchName }),
-        ctx.git.log({ fs: ctx.fs, dir: ctx.dir, ref: `refs/remotes/${tracking}` }),
-      ]) as [Array<{ oid: string }>, Array<{ oid: string }>];
-      const localIds = new Set(local.map((c) => c.oid));
-      const remoteIds = new Set(upstream.map((c) => c.oid));
-      ahead = local.filter((c) => !remoteIds.has(c.oid)).length;
-      behind = upstream.filter((c) => !localIds.has(c.oid)).length;
-    }
-    return { branchName, tracking, ahead, behind };
+    return { branchName, remote, upstreamBranch, tracking: upstream ? tracking : null, upstream };
   }
   async function identity(workspacePath: string) {
     const ctx = await context(workspacePath);
@@ -180,15 +205,13 @@ export function createMobileGitService(options: { load?: (workspacePath: string)
    * 共同祖先在两条历史里按提交顺序找第一个公共提交；找不到就如实报错，不给一个假的比较基准。
    */
   async function branchComparison(workspacePath: string, ctx: GitContext): Promise<GitBranchComparison> {
-    const { branchName, tracking } = await branchInfo(ctx);
+    const { branchName, tracking, upstream } = await branchInfo(ctx);
     const headRef = branchName ?? "HEAD";
-    if (!tracking) return { baseRef: null, headRef, comparisonLabel: null, changes: [] };
-    const localLog = await ctx.git.log({ fs: ctx.fs, dir: ctx.dir, ref: "HEAD" }) as Array<{ oid: string }>;
-    const remoteLog = await ctx.git.log({ fs: ctx.fs, dir: ctx.dir, ref: `refs/remotes/${tracking}` }) as Array<{ oid: string }>;
-    const remoteIds = new Set(remoteLog.map(commit => commit.oid));
-    const base = localLog.find(commit => remoteIds.has(commit.oid))?.oid ?? null;
+    if (!tracking || !upstream) return { baseRef: null, headRef, comparisonLabel: null, changes: [] };
+    const head = await ctx.git.resolveRef({ fs: ctx.fs, dir: ctx.dir, ref: "HEAD" });
+    const { base } = await compareHistory(ctx, head, upstream);
     if (!base) throw new Error("本地分支与上游没有共同祖先，无法比较差异。");
-    const rows = await compareTrees(ctx, base, "HEAD");
+    const rows = await compareTrees(ctx, base, head);
     const changes: GitFileChange[] = [];
     for (const row of rows) {
       // 行级增删复用差异引擎（git-diff.ts），不另写一套行数统计。
@@ -384,12 +407,12 @@ export function createMobileGitService(options: { load?: (workspacePath: string)
     },
     async push({ workspacePath }): Promise<GitPushResult> {
       const ctx = await context(workspacePath);
-      const { branchName, tracking } = await branchInfo(ctx);
+      const { branchName, remote, upstreamBranch } = await branchInfo(ctx);
       if (!branchName) throw new Error("当前处于游离 HEAD 状态，无法推送。");
       const remotes = (await ctx.git.listRemotes({ fs: ctx.fs, dir: ctx.dir })) as Array<{ remote: string; url: string }>;
       // 远端选择与桌面一致：有上游用上游的远端，否则用唯一已配置远端，再退回 origin。
-      const remoteName = tracking
-        ? tracking.split("/")[0]
+      const remoteName = remote && upstreamBranch
+        ? remote
         : remotes.length === 1 ? remotes[0]!.remote : "origin";
       if (!remotes.some(remote => remote.remote === remoteName)) {
         throw new Error(`远端 ${remoteName} 不存在${remotes.length ? `（可用远端：${remotes.map(remote => remote.remote).join("、")}）` : "（仓库还没有配置任何远端）"}。`);
@@ -402,7 +425,7 @@ export function createMobileGitService(options: { load?: (workspacePath: string)
         branch: branchName,
         input: { remote: remoteName },
         // 桌面在原先没有上游时用 `git push --set-upstream`；端侧等价写法是写这两条配置。
-        establishUpstream: !tracking,
+        establishUpstream: !remote || !upstreamBranch,
       });
       return {
         branchName,

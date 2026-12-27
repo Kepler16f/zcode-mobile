@@ -195,6 +195,21 @@ try {
   await git.writeRef({ fs, dir: panelDir, ref: "refs/remotes/origin/main", value: remoteOnly });
   await git.setConfig({ fs, dir: panelDir, path: "branch.main.remote", value: "origin" });
   await git.setConfig({ fs, dir: panelDir, path: "branch.main.merge", value: "refs/heads/main" });
+  let historyReads = 0;
+  const countedGit = { ...git, log: args => { historyReads++; return git.log(args); } };
+  const trackingPanel = createMobileGitService({
+    load: async () => ({ git: countedGit, fs, dir: panelDir, isRepository: true }),
+  });
+  const first = await trackingPanel.getRepositorySummary({ workspacePath: panelDir });
+  assert.deepEqual([first.ahead, first.behind], [1, 1]);
+  const cost = historyReads;
+  await trackingPanel.getRepositorySummary({ workspacePath: panelDir });
+  assert.equal(historyReads, cost, "提交不变时复用计数");
+  await git.writeRef({ fs, dir: panelDir, ref: "refs/remotes/origin/main", value: localOnly, force: true });
+  const synced = await trackingPanel.getRepositorySummary({ workspacePath: panelDir });
+  assert.deepEqual([synced.ahead, synced.behind], [0, 0]);
+  assert.equal(historyReads, cost, "相同提交不扫描历史");
+  await git.writeRef({ fs, dir: panelDir, ref: "refs/remotes/origin/main", value: remoteOnly, force: true });
   const comparison = await panel.getBranchComparison({ workspacePath: panelDir });
   assert.equal(comparison.baseRef, "origin/main");
   assert.equal(comparison.headRef, "main");
@@ -229,12 +244,13 @@ try {
   };
   const flush = Buffer.from("0000", "ascii");
   let pushBody = "";
+  let targetRef = "refs/heads/main";
   const server = httpModule.createServer((req, res) => {
     if (req.method === "GET") {
       // 远端广告：只有一个旧提交 → 客户端会真的发起推送
       // 内容类型必须与请求的服务名一致，否则对端会把它当「哑 HTTP」并报 SmartHttpError。
       res.writeHead(200, { "content-type": "application/x-git-receive-pack-advertisement" });
-      res.end(Buffer.concat([pkt("# service=git-receive-pack\n"), flush, pkt(`${baseCommit} refs/heads/main\x00report-status\n`), flush]));
+      res.end(Buffer.concat([pkt("# service=git-receive-pack\n"), flush, pkt(`${baseCommit} ${targetRef}\x00report-status\n`), flush]));
       return;
     }
     req.on("data", chunk => { pushBody += chunk; });
@@ -250,7 +266,7 @@ try {
           payload,
         ]);
       };
-      res.end(Buffer.concat([band("unpack ok\n"), band("ok refs/heads/main\n"), flush]));
+      res.end(Buffer.concat([band("unpack ok\n"), band("ok " + targetRef + "\n"), flush]));
     });
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -270,6 +286,14 @@ try {
     // 已有上游时再次推送不再声称建立上游
     const again = await panel.push({ workspacePath: panelDir });
     assert.equal(again.setUpstream, false);
+    targetRef = "refs/heads/release";
+    pushBody = "";
+    await git.setConfig({ fs, dir: panelDir, path: "branch.main.merge", value: targetRef });
+    await git.writeRef({ fs, dir: panelDir, ref: "refs/remotes/origin/release", value: baseCommit });
+    const different = await panel.push({ workspacePath: panelDir });
+    assert.ok(pushBody.includes(targetRef));
+    assert.equal(different.trackingBranchName, "origin/release");
+    assert.equal(different.summary.trackingBranchName, different.trackingBranchName);
   } finally {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));

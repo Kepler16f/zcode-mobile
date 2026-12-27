@@ -66,6 +66,7 @@ export type UpdateCheckResult = {
   hasUpdate?: boolean;
   current?: string;
   currentCode?: number;
+  latestCode?: number;
   latest?: string;
   tag?: string;
   url?: string;

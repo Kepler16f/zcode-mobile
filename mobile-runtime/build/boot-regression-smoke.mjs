@@ -13,6 +13,9 @@ try {
  const meta=await page.evaluate(()=>({stubbed:globalThis.__zcodeMobileMeta.stubbed,degraded:globalThis.__zcodeMobileMeta.degraded}));
  assert.ok(!meta.stubbed.includes('codingPlanSubscriptionService'));
  assert.ok(meta.stubbed.includes('credentialService'));
+ for (const name of ['skillSyncService', 'pluginSyncService']) {
+   assert.ok(!meta.stubbed.includes(name), name + ' should use the mobile implementation');
+ }
  console.log('PASS 无凭据桥时公开套餐服务不会被占位替换');
  await page.waitForFunction(()=>!document.getElementById('booting'));
  console.log('PASS 正常启动撤下动画');

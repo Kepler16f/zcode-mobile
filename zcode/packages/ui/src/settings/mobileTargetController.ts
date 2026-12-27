@@ -27,6 +27,9 @@ export interface MobileRemoteProject {
   hostId: string;
   name: string;
   offline: boolean;
+  /** 旧版目录没有项目 ID，重建桥接后用同一条目和根路径找回已确认的映射。 */
+  legacyEntryId?: string;
+  legacyRoot?: string;
 }
 
 export interface MobileRemoteProjectTask {

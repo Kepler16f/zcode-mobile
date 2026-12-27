@@ -883,6 +883,8 @@ const memberDirectory = {
     { id: "offline-entry", hostId: "source-offline", projectId: "offline-project", name: "离线项目" },
   ],
 };
+let sourceOffline = false;
+let finishSlowRead;
 const memberTree = {
   projects: [{ id: "project-a", hostId: "source-a", name: "远端同 ID 项目", roots: [{ rootPath: "/source/project" }] }],
   tasks: [{ taskId: "source-task", hostId: "source-a", projectId: null, title: "远端独立任务", workspacePath: "/source/default" }],
@@ -919,7 +921,10 @@ class DirectoryRelayWebSocket extends MockRelayWebSocket {
     });
     this.host = new ChannelServer(this.peer.protocol, "", 10);
     this.host.registerChannel("project", ProxyChannel.fromService({ async readTree(input) {
-      if (input?.hostId === "source-offline") throw new Error("offline");
+      if (input?.hostId === "source-offline") {
+        return new Promise(resolve => { finishSlowRead = resolve; });
+      }
+      if (input?.hostId === "source-a" && sourceOffline) throw new Error("offline");
       return input?.hostId === "source-a" ? memberTree : currentTree;
     } }));
     this.host.registerChannel("remote-projects", ProxyChannel.fromService({ async readDirectory() { return memberDirectory; } }));
@@ -946,7 +951,7 @@ const directoryManager = new mgrMod.MobileRemoteDesktopManager({
 });
 try {
   await directoryManager.connectByUrl(realV4Url);
-  await waitUntil(() => directoryManager.getSnapshot().projectDirectory?.projects.length === 5, 2000, "modern project directory");
+  await waitUntil(() => directoryManager.getSnapshot().projectDirectory?.tasks.some(t => t.taskId === "source-task"), 2000, "modern project directory");
   const directory = directoryManager.getSnapshot().projectDirectory;
   assert.deepEqual(directory.projects.map((p) => [p.hostId, p.id]), [
     ["local", "project-a"], ["local", "project-b"], ["local", "project-c"],
@@ -956,6 +961,24 @@ try {
   assert.deepEqual(directory.tasks.map((t) => [t.taskId, t.projectId]), [
     ["unassigned", null], ["owned", "project-a"], ["source-task", null],
   ]);
+  assert.ok(finishSlowRead, "慢主机不应阻塞正常主机");
+  const releaseObsoleteRead = finishSlowRead;
+  memberTree.tasks.push({ ...memberTree.tasks[0], taskId: "legacy-owned", projectId: "project-a" });
+  projectChanges.fire({ channel: "state:projects" });
+  const snapshot = () => directoryManager.getSnapshot().projectDirectory;
+  const member = () => snapshot().projects.find(p => p.hostId === "source-a");
+  await waitUntil(() => snapshot().tasks.some(t => t.taskId === "legacy-owned"), 2000, "refresh while another host stalls");
+  sourceOffline = true;
+  projectChanges.fire({ channel: "state:projects" });
+  await waitUntil(() => member()?.offline, 2000, "legacy project offline");
+  assert.equal(member().id, "project-a");
+  assert.ok(snapshot().tasks.some(t => t.taskId === "legacy-owned"));
+  sourceOffline = false;
+  projectChanges.fire({ channel: "state:projects" });
+  await waitUntil(() => member()?.offline === false, 2000, "legacy project recovered");
+  releaseObsoleteRead({ projects: [{ hostId: "source-offline", id: "offline-project", name: "stale" }], tasks: [] });
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.ok(!snapshot().projects.some(p => p.name === "stale"));
   const directorySocket = MockRelayWebSocket.instances.findLast((ws) => ws instanceof DirectoryRelayWebSocket);
   await directoryManager.openRemoteProjectTarget({ projectId: "project-b", hostId: "local" });
   const projectRequest = directorySocket.sentMessages.findLast((m) => m.payload?.project)?.payload;

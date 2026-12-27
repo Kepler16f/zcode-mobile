@@ -45,6 +45,15 @@ export function parseZCodeBuiltinProviderConfigRules(input: unknown): {
   providers: ProviderConfigMap;
   providerTemplates: ProviderTemplateMap;
 } {
+  // 桌面修订 53 新增两种 Google 原生协议。旧运行时不能发这些请求，
+  // 仅跳过对应模板，避免连带丢掉同一份内置或在线配置中的 GLM 等可用模型。
+  if (input && typeof input === "object" && "templateRules" in input && Array.isArray(input.templateRules)) {
+    const templateRules = input.templateRules.filter((rule) => {
+      const type = rule?.config?.api?.type;
+      return type !== "google-generative-ai" && type !== "google-interactions";
+    });
+    input = { ...input, templateRules };
+  }
   const parsed = builtinProviderConfigRulesSchema.parse(input);
   return {
     providers: createProviderRules(parsed.providerRules),
